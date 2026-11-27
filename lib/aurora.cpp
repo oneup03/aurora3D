@@ -510,14 +510,25 @@ void end_frame() noexcept {
 #ifdef AURORA_ENABLE_STEAM_FRAME
         if (webgpu::g_stereoCfg.mode == AURORA_STEREO_STEAM_FRAME) {
           // Steam Frame: compose a full SbS image into one of Frame-3D-Lib's images
-          // and hand it to SteamVR. Each half is a full panel-sized eye with the
-          // letterbox placed by hand, the same two mono draws as the LeiaSR input
-          // above, and each half gets the menu UI at screen depth. Submitted early so
-          // the library's fence covers this work alone.
-          const uint32_t panelWidth = webgpu::g_graphicsConfig.surfaceConfiguration.width;
-          const uint32_t panelHeight = webgpu::g_graphicsConfig.surfaceConfiguration.height;
+          // and hand it to SteamVR. Each half gets one eye and the menu UI at screen
+          // depth. Submitted early so the library's fence covers this work alone.
+          //
+          // Each eye is sized by the EFB -- the game's internal resolution -- and
+          // NOT by the window's surface. The overlay is a SteamVR image of its own;
+          // nothing ties it to the window, and on the Frame the window is only
+          // gamescope's game display (1280x720 at the time of writing, whatever the
+          // headset's panels are). Sizing the eyes by the surface, as this did,
+          // resampled every frame down to that and capped the overlay there however
+          // high the internal resolution was set. The EFB already has the display's
+          // pixel aspect (window.cpp derives it from the window's aspect), and the
+          // library fits the overlay inside Steam's screen at the image's aspect, so
+          // each eye is its EFB copied 1:1 with no letterbox to place by hand.
+          const auto& leftEyeSource = webgpu::present_source_for(AURORA_EYE_LEFT);
+          const auto& rightEyeSource = webgpu::present_source_for(AURORA_EYE_RIGHT);
+          const uint32_t eyeWidth = leftEyeSource.size.width;
+          const uint32_t eyeHeight = leftEyeSource.size.height;
           wgpu::TextureView frameView;
-          if (webgpu::steam_frame::ensure_ready(panelWidth, panelHeight,
+          if (webgpu::steam_frame::ensure_ready(eyeWidth, eyeHeight,
                                                 webgpu::g_graphicsConfig.surfaceConfiguration.format)) {
             frameView = webgpu::steam_frame::begin_frame();
           }
@@ -527,8 +538,8 @@ void end_frame() noexcept {
           // stays as configured.
           const webgpu::StereoUboData monoUbo{
               .mode = 0u,
-              .w = viewport.width,
-              .h = viewport.height,
+              .w = frameView ? static_cast<float>(eyeWidth) : viewport.width,
+              .h = frameView ? static_cast<float>(eyeHeight) : viewport.height,
               .hudDepth = 0.0f,
               .ghostContrast = webgpu::g_stereoCfg.ghostContrast,
               .ghostBlackFloor = webgpu::g_stereoCfg.ghostBlackFloor,
@@ -548,12 +559,11 @@ void end_frame() noexcept {
                 .colorAttachments = frameAttachments.data(),
             };
             const auto framePass = encoder.BeginRenderPass(&framePassDesc);
-            const auto leftEyeBindGroup = webgpu::create_copy_bind_group(leftResampled);
-            const auto rightEyeBindGroup = webgpu::create_copy_bind_group(rightResampled);
+            const auto leftEyeBindGroup = webgpu::create_copy_bind_group(leftEyeSource);
+            const auto rightEyeBindGroup = webgpu::create_copy_bind_group(rightEyeSource);
             for (uint32_t half = 0; half < 2; ++half) {
-              const float halfOrigin = static_cast<float>(half * panelWidth);
-              framePass.SetViewport(halfOrigin + viewport.left, viewport.top, viewport.width, viewport.height, 0.f,
-                                    1.f);
+              framePass.SetViewport(static_cast<float>(half * eyeWidth), 0.f, static_cast<float>(eyeWidth),
+                                    static_cast<float>(eyeHeight), 0.f, 1.f);
               framePass.SetPipeline(webgpu::g_CopyPipeline);
               framePass.SetBindGroup(0, half == 0 ? leftEyeBindGroup : rightEyeBindGroup, 0, nullptr);
               framePass.Draw(3);

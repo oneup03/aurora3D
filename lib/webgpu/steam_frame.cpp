@@ -119,9 +119,13 @@ CreateResult create(uint32_t eyeWidth, uint32_t eyeHeight, wgpu::TextureFormat f
 
   const uint32_t count = frame3d_buffer_count(g_ctx);
   g_images.resize(count);
+  uint32_t imageWidth = 0;
+  uint32_t imageHeight = 0;
   for (uint32_t i = 0; i < count; ++i) {
     frame3d_buffer_info info{};
     frame3d_get_buffer_info(g_ctx, i, &info);
+    imageWidth = info.width;
+    imageHeight = info.height;
     // Dawn hands the fd to Vulkan on a successful import, and takes one fd for all
     // planes; the library keeps its own, so give Dawn a duplicate.
     const int fd = dup(info.planes[0].fd);
@@ -173,7 +177,10 @@ CreateResult create(uint32_t eyeWidth, uint32_t eyeHeight, wgpu::TextureFormat f
   g_eyeWidth = eyeWidth;
   g_eyeHeight = eyeHeight;
   g_format = format;
-  Log.info("Steam Frame output ready: {}x{} per eye", eyeWidth, eyeHeight);
+  // What was asked for next to what the library allocated: the overlay's
+  // resolution is exactly this, whatever the window behind it is.
+  Log.info("Steam Frame output ready: {}x{} per eye, {} x {}x{} images", eyeWidth, eyeHeight, count, imageWidth,
+           imageHeight);
   return CreateResult::Ok;
 }
 
