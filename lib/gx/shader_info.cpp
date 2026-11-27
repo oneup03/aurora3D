@@ -1,8 +1,12 @@
 #include "shader_info.hpp"
 
 #include "../gfx/recording.hpp"
+#include "../webgpu/gpu.hpp"
+#include "stereo_texgen.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <string>
 
 #include <tracy/Tracy.hpp>
 
@@ -213,14 +217,142 @@ u32 line_texcoord_mask() noexcept {
   }
   return mask;
 }
+
+// The uniform's postex_mtx[idx]: PNMTX slots 0-9, then TEXMTX slots 10-19.
+const Mat3x4<float>* postex_mtx(u32 idx) noexcept {
+  if (idx < MaxPnMtx) {
+    return &g_gxState.pnMtx[idx].pos;
+  }
+  if (idx < MaxPnMtx + MaxTexMtx) {
+    return &g_gxState.texMtxs[idx - MaxPnMtx];
+  }
+  return nullptr;
+}
+
+std::string tex_mtx_name(GXTexMtx mtx) {
+  if (mtx == GX_IDENTITY) {
+    return "IDENTITY";
+  }
+  if (mtx < GX_TEXMTX0) {
+    return fmt::format("PNMTX{}", mtx / 3);
+  }
+  return fmt::format("TEXMTX{}", (mtx - GX_TEXMTX0) / 3);
+}
+
+std::string post_mtx_name(GXPTTexMtx mtx) {
+  if (mtx == GX_PTIDENTITY) {
+    return "PTIDENTITY";
+  }
+  return fmt::format("PTTEXMTX{}", (mtx - GX_PTTEXMTX0) / 3);
+}
+
+// Diagnostics: the first distinct detections (and, more sparingly, rejections)
+// in this process, so a play session can confirm what the detection sees.
+constexpr u32 MaxStereoTexGenLogLines = 24;      // in total
+constexpr u32 MaxStereoTexGenRejectLogLines = 6; // of which rejections
+
+void log_stereo_texgen(u32 texCoord, u32 posMtx, const TcgConfig& tcg, const ScreenTexGenFit& fit) {
+  // One line per (texcoord, slots, outcome, coarse K/lambda) so a texgen drawn
+  // every frame does not use up the budget on its own.
+  struct Signature {
+    u32 texCoord;
+    u32 posMtx;
+    GXTexMtx mtx;
+    GXPTTexMtx postMtx;
+    ScreenTexGenReject reject;
+    s32 sx;
+    s32 ty;
+    bool operator==(const Signature&) const = default;
+  };
+  static std::array<Signature, MaxStereoTexGenLogLines> seen{};
+  static u32 lines = 0;
+  static u32 rejectLines = 0;
+  const bool accepted = fit.screen_space();
+  if (lines >= MaxStereoTexGenLogLines || (!accepted && rejectLines >= MaxStereoTexGenRejectLogLines)) {
+    return;
+  }
+  const auto coarse = [&](double k) {
+    const double v = fit.lambda != 0.0 ? k / fit.lambda : k;
+    return std::isfinite(v) ? static_cast<s32>(std::lround(std::clamp(v, -1e6, 1e6) * 8.0)) : 0;
+  };
+  const Signature sig{texCoord, posMtx, tcg.mtx, tcg.postMtx, fit.reject, coarse(fit.ksx), coarse(fit.kty)};
+  const auto seenEnd = seen.begin() + lines;
+  if (std::find(seen.begin(), seenEnd, sig) != seenEnd) {
+    return;
+  }
+  seen[lines++] = sig;
+  if (!accepted) {
+    ++rejectLines;
+  }
+  const auto stereoShift = g_gxState.stereoShift;
+  if (accepted) {
+    Log.info("stereo texgen: tex{} screen-space (pos PNMTX{} mtx {} post {}) K=({:.5g}, {:.5g}; {:.5g}, {:.5g}) "
+             "C=({:.5g}, {:.5g}) lambda={:.5g} resid={:.3g} shift=({:.4g}, {:.4g})",
+             texCoord, posMtx, tex_mtx_name(tcg.mtx), post_mtx_name(tcg.postMtx), fit.ksx, fit.ksy, fit.ktx, fit.kty,
+             fit.csw, fit.ctw, fit.lambda, fit.residualRatio, stereoShift.x, stereoShift.y);
+  } else {
+    Log.info("stereo texgen: tex{} rejected ({}) (pos PNMTX{} mtx {} post {}) K=({:.5g}, {:.5g}; {:.5g}, {:.5g}) "
+             "lambda={:.5g} resid={:.3g}",
+             texCoord, screen_texgen_reject_name(fit.reject), posMtx, tex_mtx_name(tcg.mtx),
+             post_mtx_name(tcg.postMtx), fit.ksx, fit.ksy, fit.ktx, fit.kty, fit.lambda, fit.residualRatio);
+  }
+}
+
+// Single-pass stereo: (ksx, ktx) per texcoord for screen-space projective
+// texgens (see fit_screen_space_texgen), which the shader multiplies by the
+// vertex's clip-x stereo shift and adds to (s, t). Zero everywhere unless this
+// is a replay frame and the draw carries a stereo shift, so it changes nothing
+// outside replay frames; zero for every texcoord it cannot vouch for.
+std::array<Vec2<f32>, MaxTexCoord> stereo_texgen_shift(const ShaderInfo& info, const ShaderConfig& config) noexcept {
+  std::array<Vec2<f32>, MaxTexCoord> out{};
+  if (info.stereoTexGens.none() || !webgpu::g_stereoSinglePass || g_gxState.stereoShift == Vec2<f32>{}) {
+    return out;
+  }
+  // stereoTexGens excludes PNMTXIDX draws, so the shader's position matrix is
+  // postex_mtx[imm.current_pnmtx]. command_processor rebuilds the uniform when
+  // currentPnMtx changes for such a shader.
+  const u32 posMtxIdx = g_gxState.currentPnMtx;
+  const Mat3x4<float>* posMtx = postex_mtx(posMtxIdx);
+  if (posMtx == nullptr) {
+    return out;
+  }
+  for (u32 i = 0; i < MaxTexCoord; ++i) {
+    if (!info.stereoTexGens.test(i)) {
+      continue;
+    }
+    // The same matrix selection the shader generator makes for tc{i}_tmp / tc{i}_proj.
+    const auto& tcg = config.tcgs[i];
+    const Mat3x4<float>* texMtx = nullptr;
+    if (tcg.mtx != GX_IDENTITY) {
+      texMtx = postex_mtx(static_cast<u32>(tcg.mtx) / 3);
+      if (texMtx == nullptr) {
+        continue;
+      }
+    }
+    const Mat3x4<float>* postMtx = nullptr;
+    if (tcg.postMtx != GX_PTIDENTITY) {
+      const u32 postMtxIdx = (static_cast<u32>(tcg.postMtx) - GX_PTTEXMTX0) / 3;
+      if (postMtxIdx >= MaxPTTexMtx) {
+        continue;
+      }
+      postMtx = &g_gxState.ptTexMtxs[postMtxIdx];
+    }
+    const auto fit = fit_screen_space_texgen(g_gxState.proj, *posMtx, texMtx, postMtx);
+    log_stereo_texgen(i, posMtxIdx, tcg, fit);
+    if (fit.screen_space()) {
+      out[i] = {static_cast<f32>(fit.ksx), static_cast<f32>(fit.ktx)};
+    }
+  }
+  return out;
+}
 } // namespace
 
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   ZoneScoped;
 
   ShaderInfo info{
-      // render/logical viewport size, proj
-      .uniformSize = 8 + 8 + 64,
+      // render/logical viewport size, proj, stereo_shift
+      .uniformSize = 8 + 8 + 64 + 16,
   };
 
   if (config.lineMode != 0) {
@@ -340,11 +472,19 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
   info.uniformSize += info.sampledKColors.count() * sizeof(Vec4<float>);
+  // Single-pass stereo texgen candidates; see ShaderInfo::stereoTexGens. Points
+  // and lines are left alone, and a per-vertex position matrix makes the
+  // position matrix unknowable at uniform-build time.
+  const bool stereoTexGenDraw = config.lineMode == 0 && config.attrs[GX_VA_PNMTXIDX].attrType == GX_NONE;
   for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
     if (!info.sampledTexCoords.test(i)) {
       continue;
     }
     const auto& tcg = config.tcgs[i];
+    if (stereoTexGenDraw && tcg.src == GX_TG_POS && tcg.type == GX_TG_MTX3x4 && !tcg.normalize &&
+        config.attrs[GX_VA_TEX0MTXIDX + i].attrType == GX_NONE) {
+      info.stereoTexGens.set(i);
+    }
     if (tcg.postMtx != GX_PTIDENTITY) {
       u32 postMtxIdx = (tcg.postMtx - GX_PTTEXMTX0) / 3;
       info.usesPTTexMtx.set(postMtxIdx);
@@ -369,7 +509,7 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   return info;
 }
 
-static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, const ShaderConfig& config) noexcept {
   buf.reserve_extra(info.uniformSize);
 
   buf.append<f32>(g_gxState.renderViewport.width);
@@ -396,6 +536,9 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     proj.m2 = proj.m2 + proj.m3;
   }
   buf.append(proj);
+  // stereo_shift: vec4f, (wScale, offset) in xy. Inert unless the pass is
+  // replayed, because only then does the eye sign in the immediates go non-zero.
+  buf.append(Vec4<float>{g_gxState.stereoShift.x, g_gxState.stereoShift.y, 0.f, 0.f});
 
   for (int i = 0; i < MaxPnMtx; i++) {
     buf.append(g_gxState.pnMtx[i].pos);
@@ -474,8 +617,13 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
     fog.rangeK[2][3] = fog.rangeK[2][1];
     buf.append(fog);
   }
-  for (const auto& scale : g_gxState.texCoordScales) {
-    buf.append(Vec4{static_cast<f32>(scale.scaleS) + 1.0f, static_cast<f32>(scale.scaleT) + 1.0f, 0.0f, 0.0f});
+  // texcoord_scale: xy = texture size scale (indirect stages read only .xy),
+  // zw = single-pass stereo texgen shift coefficients (ksx, ktx).
+  const auto stereoTexGen = stereo_texgen_shift(info, config);
+  for (u32 i = 0; i < MaxTexCoord; ++i) {
+    const auto& scale = g_gxState.texCoordScales[i];
+    buf.append(Vec4{static_cast<f32>(scale.scaleS) + 1.0f, static_cast<f32>(scale.scaleT) + 1.0f, stereoTexGen[i].x,
+                    stereoTexGen[i].y});
   }
   if (info.usedIndTexMtxs.any()) {
     for (u32 i = 0; i < MaxIndTexMtxs; ++i) {
@@ -492,11 +640,11 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   }
 }
 
-gfx::Range build_uniform(const ShaderInfo& info) noexcept {
+gfx::Range build_uniform(const ShaderInfo& info, const ShaderConfig& config) noexcept {
   ZoneScoped;
   static ByteBuffer buf;
   buf.clear();
-  fill_uniform(buf, info);
+  fill_uniform(buf, info, config);
   return gfx::push_uniform(buf.data(), buf.size());
 }
 } // namespace aurora::gx

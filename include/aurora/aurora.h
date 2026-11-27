@@ -230,6 +230,15 @@ typedef struct {
   AuroraSrCrosstalkMode srCrosstalkMode;
   float srCrosstalkStrength;
   float srWeaveContrast;
+
+  // Experimental single-pass ("record once, replay per eye") stereo. The game
+  // runs its painter once with the centre camera; Aurora encodes every EFB pass
+  // twice, once into each eye's targets, with the per-draw horizontal shift set
+  // through GXSetStereoShift (or the projection shear tag, see GXAurora.h)
+  // applied in the vertex shader. Takes effect at the next frame boundary; read
+  // aurora_stereo_single_pass_active() for the state of the current frame.
+  // false = the two-pass painter, unchanged.
+  bool singlePass;
 } AuroraStereoConfig;
 
 typedef enum {
@@ -240,6 +249,12 @@ typedef enum {
 void aurora_set_stereo_config(const AuroraStereoConfig* cfg);
 void aurora_set_active_eye(AuroraEye eye);
 AuroraEye aurora_get_active_eye();
+// True for a "replay frame": the most recent config pushed before this frame's
+// aurora_begin_frame had singlePass set and a mode other than OFF. Latched once
+// per frame, so a config pushed mid-frame only takes effect next frame. In a
+// replay frame aurora_set_active_eye(AURORA_EYE_RIGHT) is ignored -- the painter
+// runs once, recording into the left eye, and Aurora replays it for the right.
+bool aurora_stereo_single_pass_active(void);
 bool aurora_stereo_mode_supported(AuroraStereoMode mode);
 // True once a live LeiaSR weaver has accepted the srCrosstalk* settings, i.e.
 // the panel is weaving and the SR runtime exposes its anti-crosstalk controls.

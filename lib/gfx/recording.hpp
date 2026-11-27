@@ -21,8 +21,11 @@ void increment_merged_draw_count() noexcept;
 
 namespace testing {
 void suppress_render_worker(bool suppress) noexcept;
+// eye: 0 for the shared / left-eye offscreen targets, 1 for the right-eye set a
+// replayed single-pass stereo session encodes into.
 void seed_offscreen_cache(uint32_t width, uint32_t height, wgpu::TextureFormat colorFormat,
-                          wgpu::TextureFormat depthFormat);
+                          wgpu::TextureFormat depthFormat, uint32_t eye = 0);
+bool offscreen_cache_contains(uint32_t width, uint32_t height, uint32_t eye) noexcept;
 }
 
 } // namespace aurora::gfx::detail
@@ -54,7 +57,13 @@ void finish();
 void begin_color_pass(const ColorPassDescriptor& desc);
 void end_color_pass();
 void queue_texture_copy(wgpu::TexelCopyTextureInfo src, wgpu::TexelCopyTextureInfo dst, wgpu::Extent3D size);
-void begin_offscreen(uint32_t width, uint32_t height);
+// stereoReplay: in a single-pass stereo frame, let the session be encoded once
+// per eye into per-eye targets, from its first eye-dependent draw on (see
+// note_eye_dependent_draw); until then, and if none comes, it is encoded once.
+// For the game's own offscreen framebuffers, whose inputs are often per-eye EFB
+// copies. Passes opened through the public create_pass API leave it off: their
+// consumers take single snapshots.
+void begin_offscreen(uint32_t width, uint32_t height, bool stereoReplay = false);
 void end_offscreen();
 // Stereo: seal the current EFB pass and start a fresh one bound to the
 // buffers of webgpu::g_activeEye. The caller is responsible for draining the
@@ -103,9 +112,21 @@ DrawData* get_last_draw_command();
 template <typename PipelineConfig>
 PipelineRef pipeline_ref(const PipelineConfig& config);
 
+// rightTexture: single-pass stereo twin, resolved by the right-eye encode of a
+// replayed pass (see current_pass_replays_stereo). Must be null otherwise.
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
                        Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
-                       GXPixelFmt sourceFormat);
+                       GXPixelFmt sourceFormat, TextureHandle rightTexture = {});
+// Single-pass stereo: whether the pass being recorded will be encoded once per
+// eye. False outside replay frames, for color passes and create_pass passes, and
+// for an offscreen pass that has recorded nothing eye-dependent so far.
+bool current_pass_replays_stereo() noexcept;
+// Single-pass stereo: the GX draw being recorded can differ between the eyes (it
+// samples a right-eye copy twin, or has a non-zero stereo shift). Turns the
+// current pass of a lazy offscreen session, and every later pass of it,
+// replayed; a no-op anywhere else. Call only in replay frames, before any copy
+// that seals the pass, so the copy's twin decision sees it.
+void note_eye_dependent_draw() noexcept;
 uint32_t align_uniform(uint32_t value);
 Vec2<uint32_t> get_render_target_size() noexcept;
 void set_viewport(const Viewport& viewport) noexcept;

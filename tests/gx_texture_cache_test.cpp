@@ -46,6 +46,7 @@ protected:
   void SetUp() override {
     texture::shutdown();
     g_gxState = {};
+    webgpu::g_stereoSinglePass = false;
     testing::reset_texture_stubs();
     texture::end_frame();
   }
@@ -318,6 +319,73 @@ TEST_F(GxTextureCacheTest, StereoCopiesResolvePerEyeWithFallback) {
   EXPECT_EQ(g_gxState.textures[1].ref, shared);
 
   webgpu::g_activeEye = AURORA_EYE_LEFT;
+}
+
+TEST_F(GxTextureCacheTest, SinglePassResolvesRightEyeCopyTwins) {
+  std::array<uint8_t, 16> destination{};
+  std::array<uint8_t, 16> leftOnly{};
+  std::array<uint8_t, 32> palette{};
+  const auto left = testing::make_texture_handle(2, 2);
+  const auto right = testing::make_texture_handle(2, 2);
+  const auto shared = testing::make_texture_handle(2, 2);
+  const auto paletteLeft = testing::make_texture_handle(4, 4, GX_TF_C8);
+  const auto paletteRight = testing::make_texture_handle(4, 4, GX_TF_C8);
+  g_gxState.loadedTextures[0] = make_texture(destination.data(), 1);
+  g_gxState.loadedTextures[1] = make_texture(leftOnly.data(), 2);
+  g_gxState.loadedTextures[2] = make_texture(palette.data(), 3, GX_TF_C8, 4, 4);
+  g_gxState.loadedTextures[2].tlut = GX_TLUT0;
+  g_gxState.loadedTluts[0] = make_tlut(palette.data(), 1, 256);
+  g_gxState.copyTextures[AURORA_EYE_LEFT][destination.data()] = {.handle = left, .revision = 1};
+  g_gxState.copyTextures[AURORA_EYE_RIGHT][destination.data()] = {.handle = right, .revision = 1};
+  g_gxState.copyTextures[AURORA_EYE_LEFT][leftOnly.data()] = {.handle = shared, .revision = 1};
+  g_gxState.copyTextures[AURORA_EYE_LEFT][palette.data()] = {.handle = paletteLeft, .revision = 1};
+  g_gxState.copyTextures[AURORA_EYE_RIGHT][palette.data()] = {.handle = paletteRight, .revision = 1};
+  ShaderInfo info{};
+  info.sampledTextures.set(0);
+  info.sampledTextures.set(1);
+  info.sampledTextures.set(2);
+
+  // Outside a replay frame the right eye never gets an override.
+  resolve_sampled_textures(info);
+  EXPECT_EQ(g_gxState.textures[0].ref, left);
+  EXPECT_FALSE(g_gxState.texturesRight[0]);
+  EXPECT_FALSE(g_gxState.texturesRight[2]);
+  EXPECT_EQ(testing::palette_conversions(), 1);
+
+  webgpu::g_stereoSinglePass = true;
+  texture::invalidate_bindings();
+  resolve_sampled_textures(info);
+  // Recording stays on the left eye; the twins ride along for the right encode.
+  EXPECT_EQ(g_gxState.textures[0].ref, left);
+  EXPECT_EQ(g_gxState.texturesRight[0], right);
+  EXPECT_EQ(g_gxState.textures[1].ref, shared);
+  EXPECT_FALSE(g_gxState.texturesRight[1]);
+  // A palette conversion of a copy converts each eye's copy into its own texture.
+  ASSERT_TRUE(g_gxState.texturesRight[2]);
+  EXPECT_NE(g_gxState.texturesRight[2], g_gxState.textures[2].ref);
+  EXPECT_EQ(testing::palette_conversions(), 2);
+
+  webgpu::g_stereoSinglePass = false;
+  texture::invalidate_bindings();
+  resolve_sampled_textures(info);
+  EXPECT_FALSE(g_gxState.texturesRight[0]);
+  EXPECT_FALSE(g_gxState.texturesRight[2]);
+}
+
+TEST_F(GxTextureCacheTest, SinglePassOffscreenCopyFallsBackToLeft) {
+  // A copy only the left encode made (offscreen) has no right twin; the right
+  // eye must not pick up a different texture.
+  std::array<uint8_t, 16> destination{};
+  const auto left = testing::make_texture_handle(2, 2);
+  g_gxState.loadedTextures[0] = make_texture(destination.data(), 1);
+  g_gxState.copyTextures[AURORA_EYE_LEFT][destination.data()] = {.handle = left, .revision = 1};
+  g_gxState.copyTextures[AURORA_EYE_RIGHT][destination.data()] = {.handle = left, .revision = 1};
+  ShaderInfo info{};
+  info.sampledTextures.set(0);
+  webgpu::g_stereoSinglePass = true;
+  resolve_sampled_textures(info);
+  EXPECT_EQ(g_gxState.textures[0].ref, left);
+  EXPECT_FALSE(g_gxState.texturesRight[0]);
 }
 
 TEST_F(GxTextureCacheTest, ObjectAgingKeepsContentEntry) {

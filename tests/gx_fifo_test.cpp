@@ -6,6 +6,7 @@
 
 #include "gx_test_common.hpp"
 #include "__gx.h"
+#include "webgpu/gpu.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -25,8 +26,13 @@ extern std::atomic<uint32_t> endOffscreenCount;
 extern std::atomic<uint32_t> resolvePassCount;
 extern std::atomic<uint32_t> offscreenWidth;
 extern std::atomic<uint32_t> offscreenHeight;
+extern std::atomic<uint32_t> eyeDependentDrawCount;
 } // namespace testing
 } // namespace aurora::gfx
+
+namespace aurora::gx {
+extern gfx::BindGroupRef g_testRightBindGroup;
+} // namespace aurora::gx
 
 namespace {
 bool wait_for(const std::atomic<uint32_t>& value, uint32_t expected) {
@@ -2559,6 +2565,220 @@ TEST_F(GXFifoTest, GetProjectionAndScissorShadowState) {
   EXPECT_EQ(top, 24u);
   EXPECT_EQ(width, 320u);
   EXPECT_EQ(height, 240u);
+}
+
+// --- Single-pass stereo shift (GX_AURORA_SET_STEREO_SHIFT, projection tag) ---
+
+namespace {
+// Puts the process in a replay frame for one test and restores the globals.
+struct ReplayFrameScope {
+  bool savedLatch = aurora::webgpu::g_stereoSinglePass;
+  AuroraStereoConfig savedCfg = aurora::webgpu::g_stereoCfg;
+
+  explicit ReplayFrameScope(float convergence) {
+    aurora::webgpu::g_stereoSinglePass = true;
+    aurora::webgpu::g_stereoCfg.mode = AURORA_STEREO_SBS;
+    aurora::webgpu::g_stereoCfg.singlePass = true;
+    aurora::webgpu::g_stereoCfg.convergence = convergence;
+  }
+  ~ReplayFrameScope() {
+    aurora::webgpu::g_stereoSinglePass = savedLatch;
+    aurora::webgpu::g_stereoCfg = savedCfg;
+  }
+};
+
+aurora::Mat4x4<float> perspective_with_shear(float shear) {
+  aurora::Mat4x4<float> proj{};
+  proj.m0[0] = 1.5f;
+  proj.m0[2] = shear;
+  proj.m1[1] = 2.0f;
+  proj.m2[2] = -1.002f;
+  proj.m2[3] = -0.2002f;
+  proj.m3[2] = -1.0f;
+  return proj;
+}
+} // namespace
+
+TEST_F(GXFifoTest, StereoShift_EncodesAuroraCommandAndShadow) {
+  GXSetStereoShift(0.25f, -1.5f);
+  auto bytes = capture_fifo();
+  EXPECT_TRUE(has_aurora_cmd(bytes, GX_AURORA_SET_STEREO_SHIFT));
+
+  f32 wScale = 0.f, offset = 0.f;
+  GXGetStereoShift(&wScale, &offset);
+  EXPECT_FLOAT_EQ(wScale, 0.25f);
+  EXPECT_FLOAT_EQ(offset, -1.5f);
+
+  reset_gx_state();
+  gxState().dirty = 0;
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.x, 0.25f);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.y, -1.5f);
+  // Lives in the draw uniform, so draws on either side of it must not merge.
+  EXPECT_NE(g_gxState.dirty & aurora::gx::DirtyUniform, 0);
+}
+
+TEST_F(GXFifoTest, StereoShift_ProjectionLoadResets) {
+  const auto proj = perspective_with_shear(0.f);
+  GXSetStereoShift(0.25f, -1.5f);
+  GXSetProjection(&proj, GX_PERSPECTIVE);
+  auto bytes = capture_fifo();
+
+  f32 wScale = 1.f, offset = 1.f;
+  GXGetStereoShift(&wScale, &offset);
+  EXPECT_FLOAT_EQ(wScale, 0.f);
+  EXPECT_FLOAT_EQ(offset, 0.f);
+
+  reset_gx_state();
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.x, 0.f);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.y, 0.f);
+}
+
+TEST_F(GXFifoTest, StereoShift_ShearIsNotATagOutsideReplayFrames) {
+  const auto proj = perspective_with_shear(-0.05f);
+  GXSetProjection(&proj, GX_PERSPECTIVE);
+  auto bytes = capture_fifo();
+
+  f32 wScale = 1.f, offset = 1.f;
+  GXGetStereoShift(&wScale, &offset);
+  EXPECT_FLOAT_EQ(wScale, 0.f);
+  EXPECT_FLOAT_EQ(offset, 0.f);
+
+  reset_gx_state();
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.proj.m0[2], -0.05f);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.x, 0.f);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.y, 0.f);
+}
+
+TEST_F(GXFifoTest, StereoShift_ShearTagInReplayFrame) {
+  const ReplayFrameScope replay{2.0f};
+  const auto proj = perspective_with_shear(-0.05f);
+  GXSetProjection(&proj, GX_PERSPECTIVE);
+  auto bytes = capture_fifo();
+
+  f32 wScale = 0.f, offset = 0.f;
+  GXGetStereoShift(&wScale, &offset);
+  EXPECT_FLOAT_EQ(wScale, 0.05f);
+  EXPECT_FLOAT_EQ(offset, -0.1f);
+  // The client shadow keeps the tag, so a save/restore through
+  // GXGetProjectionv/GXSetProjectionv restores the shift too.
+  f32 outProj[7]{};
+  GXGetProjectionv(outProj);
+  EXPECT_FLOAT_EQ(outProj[2], -0.05f);
+
+  reset_gx_state();
+  decode_fifo(bytes);
+  // Both eyes draw from the centre projection.
+  EXPECT_FLOAT_EQ(g_gxState.proj.m0[2], 0.f);
+  EXPECT_FLOAT_EQ(g_gxState.proj.m0[0], 1.5f);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.x, 0.05f);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.y, -0.1f);
+
+  // An override, then the same projection again: the XF block dedupes, but the
+  // load still re-applies the tag.
+  GXSetStereoShift(0.f, 0.f);
+  GXSetProjection(&proj, GX_PERSPECTIVE);
+  decode_fifo(capture_fifo());
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.x, 0.05f);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.y, -0.1f);
+
+  // Orthographic loads are never tags; their [0][3] translation is untouched.
+  aurora::Mat4x4<float> ortho{};
+  ortho.m0[0] = 2.0f / 640.0f;
+  ortho.m0[3] = -1.0f;
+  ortho.m1[1] = 2.0f / 480.0f;
+  ortho.m1[3] = -1.0f;
+  ortho.m3[3] = 1.0f;
+  GXSetProjection(&ortho, GX_ORTHOGRAPHIC);
+  decode_fifo(capture_fifo());
+  EXPECT_FLOAT_EQ(g_gxState.proj.m0[3], -1.0f);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.x, 0.f);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.y, 0.f);
+}
+
+TEST_F(GXFifoTest, StereoShift_LatchChangeRedecodesIdenticalProjection) {
+  // The same XF bytes decode to different matrices under the two rules, so the
+  // projection dedup must not carry a matrix across a latch change.
+  const auto proj = perspective_with_shear(-0.05f);
+  GXSetProjection(&proj, GX_PERSPECTIVE);
+  const auto bytes = capture_fifo();
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.proj.m0[2], -0.05f);
+  {
+    const ReplayFrameScope replay{2.0f};
+    decode_fifo(bytes);
+    EXPECT_FLOAT_EQ(g_gxState.proj.m0[2], 0.f);
+  }
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.proj.m0[2], -0.05f);
+}
+
+TEST_F(GXFifoTest, StereoShift_FullProjectionResets) {
+  const ReplayFrameScope replay{2.0f};
+  const auto proj = perspective_with_shear(-0.05f);
+  GXSetProjection(&proj, GX_PERSPECTIVE);
+  GXSetProjectionFull(&proj);
+  auto bytes = capture_fifo();
+
+  f32 wScale = 1.f, offset = 1.f;
+  GXGetStereoShift(&wScale, &offset);
+  EXPECT_FLOAT_EQ(wScale, 0.f);
+  EXPECT_FLOAT_EQ(offset, 0.f);
+
+  reset_gx_state();
+  decode_fifo(bytes);
+  EXPECT_FLOAT_EQ(g_gxState.proj.m0[2], -0.05f);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.x, 0.f);
+  EXPECT_FLOAT_EQ(g_gxState.stereoShift.y, 0.f);
+}
+
+TEST_F(GXFifoTest, StereoShift_EyeDependentDrawsAreReportedInReplayFrames) {
+  using aurora::gfx::testing::eyeDependentDrawCount;
+  GXClearVtxDesc();
+  GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+  GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_U8, 0);
+  const auto state = flush_and_capture();
+  const auto triangle = [this] {
+    GXBegin(GX_TRIANGLES, GX_VTXFMT0, 3);
+    GXPosition3u8(0, 1, 2);
+    GXPosition3u8(3, 4, 5);
+    GXPosition3u8(6, 7, 8);
+    GXEnd();
+    return capture_fifo();
+  };
+  const auto plainDraw = triangle();
+  GXSetStereoShift(0.25f, -1.5f);
+  const auto shiftedDraw = triangle();
+  GXSetStereoShift(0.f, 0.f);
+  const auto unshift = capture_fifo();
+
+  // Outside replay frames nothing is reported, shift or not.
+  reset_gx_state();
+  decode_fifo(state);
+  eyeDependentDrawCount.store(0, std::memory_order_relaxed);
+  decode_fifo(shiftedDraw);
+  EXPECT_EQ(eyeDependentDrawCount.load(std::memory_order_acquire), 0u);
+  decode_fifo(unshift);
+
+  const ReplayFrameScope replay{2.0f};
+  aurora::gfx::g_testDrawCount = 0;
+  decode_fifo(plainDraw);
+  EXPECT_EQ(eyeDependentDrawCount.load(std::memory_order_acquire), 0u);
+  decode_fifo(shiftedDraw);
+  EXPECT_EQ(eyeDependentDrawCount.load(std::memory_order_acquire), 1u);
+  decode_fifo(unshift);
+  decode_fifo(plainDraw);
+  EXPECT_EQ(eyeDependentDrawCount.load(std::memory_order_acquire), 1u);
+
+  // Sampling a right-eye copy twin is eye-dependent at zero shift.
+  aurora::gx::g_testRightBindGroup = 7;
+  gxState().dirty |= aurora::gx::DirtyTextures;
+  decode_fifo(plainDraw);
+  aurora::gx::g_testRightBindGroup = 0;
+  EXPECT_EQ(eyeDependentDrawCount.load(std::memory_order_acquire), 2u);
+  EXPECT_EQ(aurora::gfx::g_testDrawCount, 4u);
 }
 
 TEST_F(GXFifoTest, Scissor_EncodesBpAndDecodesLogicalState) {

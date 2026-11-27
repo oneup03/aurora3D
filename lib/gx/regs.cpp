@@ -936,11 +936,24 @@ void xf_load_projection(const u8* data) noexcept {
     proj.m1[3] = p3;
     proj.m3[3] = 1.0f;
   } else {
-    proj.m0[2] = p1;
+    // A single-pass stereo tag is carried by the stereo shift instead (see
+    // xf_projection_stereo_shift); both eyes then draw from the centre matrix.
+    const bool replay = webgpu::g_stereoSinglePass;
+    proj.m0[2] = is_stereo_shear_tag(replay, GX_PERSPECTIVE, p1) ? 0.f : p1;
     proj.m1[2] = p3;
     proj.m3[2] = -1.0f;
   }
+  g_gxState.projDecodedForReplay = webgpu::g_stereoSinglePass;
   g_gxState.dirty |= DirtyUniform;
+}
+
+// Every projection load resets the stereo shift, or sets it from a tag. Runs for
+// deduplicated loads too: a GXSetStereoShift override between two identical
+// projection loads must still end at the second one.
+void xf_projection_stereo_shift(const u8* data) noexcept {
+  const auto projType = static_cast<GXProjectionType>(read_bits<u32>(data + 24));
+  set_stereo_shift(stereo_shift_for_projection(webgpu::g_stereoSinglePass, projType, read_bits<f32>(data + 4),
+                                               webgpu::g_stereoCfg.convergence));
 }
 
 // Compare raw bits instead of floats
@@ -975,7 +988,10 @@ bool store_xf_f32(f32& dst, u32 bits) noexcept {
 // detection alone would leave the second eye reading the first eye's
 // correction.
 bool apply_stereo_pttexmtx_correction(u32 mtxIdx, f32* flat) noexcept {
-  if (mtxIdx != 0 || webgpu::g_stereoCfg.mode == AURORA_STEREO_OFF) {
+  // In a replay frame the active eye is always the left at decode time, and the
+  // one recorded matrix serves both eyes' encodes, so a correction here would
+  // hand the left eye's to the right as well.
+  if (mtxIdx != 0 || webgpu::g_stereoCfg.mode == AURORA_STEREO_OFF || webgpu::g_stereoSinglePass) {
     return false;
   }
   const f32 q_x = flat[2 * 4 + 0];
@@ -1219,11 +1235,14 @@ void handle_xf(u16 addr, std::span<const u8> data) noexcept {
       i += 5;
       continue;
     }
-    // Projection depends only on its XF block, so identical loads can dedupe
+    // Projection depends only on its XF block (and the single-pass latch, which
+    // decides whether a stereo tag is stripped), so identical loads can dedupe
     if (reg == 0x20 && count - i >= 7) {
-      if (!xf_block_unchanged(0x20, wordData, 7)) {
+      const bool unchanged = xf_block_unchanged(0x20, wordData, 7);
+      if (!unchanged || g_gxState.projDecodedForReplay != webgpu::g_stereoSinglePass) {
         xf_load_projection(wordData);
       }
+      xf_projection_stereo_shift(wordData);
       i += 6;
       continue;
     }

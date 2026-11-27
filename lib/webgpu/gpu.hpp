@@ -62,6 +62,10 @@ extern wgpu::RenderPipeline g_UIOverlayPipeline;
 extern wgpu::Buffer g_StereoUbo;
 extern AuroraStereoConfig g_stereoCfg;
 extern AuroraEye g_activeEye;
+// Single-pass stereo latch for the frame being recorded; see
+// aurora_stereo_single_pass_active(). Written only in begin_frame, when the GX
+// FIFO is idle, so the FIFO processor reads one value for the whole frame.
+extern bool g_stereoSinglePass;
 
 // Byte size of g_StereoUbo. The six live scalars (mode, w, h, hudDepth,
 // ghostContrast, ghostBlackFloor) occupy 24 bytes; WGSL rounds a uniform-

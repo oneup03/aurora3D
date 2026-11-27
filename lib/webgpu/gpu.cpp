@@ -67,8 +67,10 @@ AuroraStereoConfig g_stereoCfg{
     .srCrosstalkMode = AURORA_SR_CROSSTALK_DEFAULT,
     .srCrosstalkStrength = 1.0f,
     .srWeaveContrast = 1.0f,
+    .singlePass = false,
 };
 AuroraEye g_activeEye = AURORA_EYE_LEFT;
+bool g_stereoSinglePass = false;
 
 // EFB -> XFB copy pipeline
 static wgpu::BindGroupLayout g_CopyBindGroupLayout;

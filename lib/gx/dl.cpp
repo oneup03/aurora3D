@@ -225,6 +225,9 @@ std::optional<Command> Reader::next() {
     if (start + 3 > mSize) {
       return fail("Aurora subcommand overrun");
     }
+    if (read_bits<u16>(mData + start + 1) == GX_AURORA_SET_STEREO_SHIFT) {
+      return passthrough(3 + 2 * sizeof(f32));
+    }
     if (read_bits<u16>(mData + start + 1) != GX_AURORA_DRAW_INDEXED) {
       return fail("unsupported Aurora subcommand");
     }

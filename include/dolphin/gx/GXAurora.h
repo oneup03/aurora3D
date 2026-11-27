@@ -96,6 +96,12 @@ extern "C" {
  */
 #define GX_AURORA_DRAW_INDEXED 0x0041
 
+/**
+ * Sets the single-pass stereo shift for subsequent draws (see GXSetStereoShift).
+ * Must be followed by two f32 values: wScale, offset.
+ */
+#define GX_AURORA_SET_STEREO_SHIFT 0x0050
+
 #define GX2_SET_POLYGON_OFFSET 0x1000
 
 
@@ -157,8 +163,39 @@ void GX2SetPolygonOffset(f32 mFrontOffset, f32 mFrontScale, f32 mBackOffset, f32
 
 /**
  * Load an arbitrary 4x4 projection matrix, avoiding the 6-parameter hardware encoding.
+ * Like any projection load, resets the stereo shift (GXSetStereoShift) to (0, 0).
  */
 void GXSetProjectionFull(const void* mtx);
+
+/**
+ * Single-pass stereo shift, per-draw state for replay frames
+ * (aurora_stereo_single_pass_active()). Every draw recorded into an EFB pass is
+ * rendered once per eye with
+ *
+ *   clip.x += eye * (wScale * clip.w + offset),   eye = -1 left, +1 right
+ *
+ * applied to its final clip-space position; (0, 0) puts it at screen depth in
+ * both eyes. An offscreen framebuffer (GXCreateFrameBuffer) is rendered once,
+ * unshifted, until it records a draw that can differ between the eyes -- a
+ * non-zero shift, or one sampling a per-eye copy (taken from the EFB or from a
+ * per-eye framebuffer) -- from which draw on it is rendered per eye like the
+ * EFB, to the end of the framebuffer.
+ * Outside replay frames the state has no effect.
+ *
+ * Every projection load resets the shift to (0, 0), except that in a replay
+ * frame a PERSPECTIVE GXSetProjection/GXSetProjectionv whose horizontal shear
+ * (matrix [0][2], the second of the six XF parameters) is non-zero is read as
+ * the right eye's stereo tag: the shift becomes wScale = -shear,
+ * offset = -wScale * convergence, and the projection is used with the shear
+ * removed. GXSetStereoShift overrides the shift until the next projection load.
+ */
+void GXSetStereoShift(f32 wScale, f32 offset);
+
+/**
+ * Reads back the stereo shift as of the calls made so far on this thread,
+ * applying the same projection reset/tag rules as the renderer.
+ */
+void GXGetStereoShift(f32* wScale, f32* offset);
 
 /**
  * Create an offscreen framebuffer and switch rendering to it.

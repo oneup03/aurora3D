@@ -267,6 +267,19 @@ bool begin_frame() noexcept {
   }
   webgpu::g_activeEye = AURORA_EYE_LEFT;
 
+  // Latch single-pass stereo here, before pass 0 is opened, and hold it for the
+  // whole frame: the game pushes its config mid-frame and reads the latch to
+  // pick its painter path, and recording, copy twins and the decoder's
+  // projection handling must all agree on one answer. The FIFO is drained at
+  // end_frame, so its processor is idle while this is written.
+  const bool singlePass = webgpu::g_stereoCfg.singlePass && webgpu::g_stereoCfg.mode != AURORA_STEREO_OFF;
+  if (singlePass != webgpu::g_stereoSinglePass) {
+    // Cached bindings carry the right-eye copy twins resolved under the old
+    // latch (GXState::texturesRight); re-resolve them.
+    gx::texture::invalidate_bindings();
+    webgpu::g_stereoSinglePass = singlePass;
+  }
+
   imgui::new_frame(window::get_window_size());
   if (!gfx::begin_frame()) {
     return false;
@@ -813,6 +826,11 @@ void aurora_set_active_eye(AuroraEye eye) {
   if (aurora::webgpu::g_activeEye == eye) {
     return;
   }
+  if (aurora::webgpu::g_stereoSinglePass) {
+    // Replay frame: recording stays on the left eye and every EFB pass is
+    // encoded again for the right one, so there is no right-eye pass to open.
+    return;
+  }
   // Flush whatever the current eye has accumulated into its render pass,
   // then start a fresh EFB pass tagged to the new eye.
   aurora::gx::fifo::drain();
@@ -833,6 +851,14 @@ AuroraEye aurora_get_active_eye() {
   return aurora::webgpu::g_activeEye;
 #else
   return AURORA_EYE_LEFT;
+#endif
+}
+
+bool aurora_stereo_single_pass_active(void) {
+#ifdef AURORA_ENABLE_GX
+  return aurora::webgpu::g_stereoSinglePass;
+#else
+  return false;
 #endif
 }
 

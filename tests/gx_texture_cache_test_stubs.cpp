@@ -36,6 +36,7 @@ auto fmt::formatter<AuroraLogLevel>::format(AuroraLogLevel level, format_context
 
 namespace aurora::webgpu {
 AuroraEye g_activeEye = AURORA_EYE_LEFT;
+bool g_stereoSinglePass = false;
 } // namespace aurora::webgpu
 
 namespace aurora::gx {

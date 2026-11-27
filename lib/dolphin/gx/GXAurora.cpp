@@ -75,6 +75,27 @@ void GXSetProjectionFull(const void* mtx) {
   for (int i = 0; i < 16; ++i) {
     GX_WRITE_F32(values[i]);
   }
+  // A projection load, so it resets the stereo shift like GXSetProjection. An
+  // arbitrary 4x4 is never read as a stereo tag.
+  __gx->stereoShift[0] = 0.f;
+  __gx->stereoShift[1] = 0.f;
+}
+
+void GXSetStereoShift(f32 wScale, f32 offset) {
+  GX_WRITE_AURORA(GX_AURORA_SET_STEREO_SHIFT);
+  GX_WRITE_F32(wScale);
+  GX_WRITE_F32(offset);
+  __gx->stereoShift[0] = wScale;
+  __gx->stereoShift[1] = offset;
+}
+
+void GXGetStereoShift(f32* wScale, f32* offset) {
+  if (wScale != nullptr) {
+    *wScale = __gx->stereoShift[0];
+  }
+  if (offset != nullptr) {
+    *offset = __gx->stereoShift[1];
+  }
 }
 
 void GX2SetPolygonOffset(f32 mFrontOffset, f32 mFrontScale, f32 mBackOffset, f32 mBackScale, f32 mClamp) {

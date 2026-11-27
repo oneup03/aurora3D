@@ -88,6 +88,9 @@ if (AURORA_ENABLE_GX)
     ../lib/gx/attr_fmt.cpp
     ../lib/gx/dl.cpp
     gx_dl_test.cpp
+    # Single-pass stereo texgen detection (pure math)
+    ../lib/gx/stereo_texgen.cpp
+    gx_stereo_texgen_test.cpp
   )
 
   target_include_directories(gx_fifo_tests PRIVATE

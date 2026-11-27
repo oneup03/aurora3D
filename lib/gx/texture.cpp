@@ -429,6 +429,20 @@ gfx::TextureHandle resolve_dynamic_palette_texture(const GXTexObj_& obj, const G
   return entry.handle;
 }
 
+// Single-pass stereo: the right-eye twin of the copy the left eye samples, or
+// null when the right eye shares it -- outside replay frames, or for a copy taken
+// from a pass encoded only once (an offscreen pass with nothing eye-dependent).
+const GXState::CopyTextureRef* find_right_copy_texture(const void* dest, const GXState::CopyTextureRef& left) noexcept {
+  if (!webgpu::g_stereoSinglePass) {
+    return nullptr;
+  }
+  const auto& copies = g_gxState.copyTextures[AURORA_EYE_RIGHT];
+  if (const auto it = copies.find(dest); it != copies.end() && it->second.handle != left.handle) {
+    return &it->second;
+  }
+  return nullptr;
+}
+
 u32 resolved_format_for_handle(const gfx::TextureHandle& handle) {
   if (!handle) {
     return GX_TF_RGBA8;
@@ -459,9 +473,16 @@ void touch_bound_texture(const GXTexObj_& obj) {
   const auto& tlut = g_gxState.loadedTluts[obj.tlut];
   if (auto tlutIt = s_tlutObjectCaches.find(tlut.tlutObjId); tlutIt != s_tlutObjectCaches.end()) {
     tlutIt->second.lastUsedFrame = s_frameCount;
-    if (auto dynamicIt = tlutIt->second.dynamicPaletteTextures.find(make_dynamic_palette_key(obj, *copyRef));
-        dynamicIt != tlutIt->second.dynamicPaletteTextures.end()) {
+    auto& dynamicTextures = tlutIt->second.dynamicPaletteTextures;
+    if (auto dynamicIt = dynamicTextures.find(make_dynamic_palette_key(obj, *copyRef));
+        dynamicIt != dynamicTextures.end()) {
       dynamicIt->second.lastUsedFrame = s_frameCount;
+    }
+    if (const auto* rightRef = find_right_copy_texture(obj.data, *copyRef); rightRef != nullptr) {
+      if (auto dynamicIt = dynamicTextures.find(make_dynamic_palette_key(obj, *rightRef));
+          dynamicIt != dynamicTextures.end()) {
+        dynamicIt->second.lastUsedFrame = s_frameCount;
+      }
     }
   }
 }
@@ -868,7 +889,10 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
     }
 
     gfx::TextureHandle handle;
+    gfx::TextureHandle rightHandle;
     const GXState::CopyTextureRef* copyRef = find_copy_texture(obj.data);
+    const GXState::CopyTextureRef* rightCopyRef =
+        copyRef != nullptr ? find_right_copy_texture(obj.data, *copyRef) : nullptr;
     if (is_palette_format(obj.format())) {
       const auto tlutIdx = static_cast<size_t>(obj.tlut);
       if (tlutIdx < g_gxState.loadedTluts.size()) {
@@ -876,6 +900,12 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
         if (tlut.data != nullptr) {
           if (copyRef != nullptr) {
             handle = resolve_dynamic_palette_texture(obj, *copyRef, tlut);
+            // The right twin's conversion is keyed by its own source identity
+            // and queued into the same pass, which runs it once before both
+            // eyes' encodes.
+            if (rightCopyRef != nullptr && handle) {
+              rightHandle = resolve_dynamic_palette_texture(obj, *rightCopyRef, tlut);
+            }
           } else if (obj.has_data()) {
             handle = texture::resolve_static_palette_texture(obj, tlut);
           }
@@ -883,12 +913,16 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept {
       }
     } else if (copyRef != nullptr) {
       handle = copyRef->handle;
+      if (rightCopyRef != nullptr) {
+        rightHandle = rightCopyRef->handle;
+      }
     } else if (obj.has_data()) {
       handle = texture::resolve_static_texture(obj);
     }
 
     obj.mFormat = resolved_format_for_handle(handle);
     textureBind = gfx::TextureBind{obj, std::move(handle), s_bindGeneration};
+    g_gxState.texturesRight[i] = std::move(rightHandle);
   }
 }
 } // namespace aurora::gx

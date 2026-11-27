@@ -109,6 +109,61 @@ struct RenderPass {
   bool sealed = false;
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
 
+  // Single-pass stereo: a pass recorded in a replay frame may be encoded twice,
+  // left then right (encoding.cpp render()) -- every EFB pass, and a game-driven
+  // offscreen pass from its first eye-dependent draw on (see
+  // note_eye_dependent_draw). The attachment/copy-source fields above are the
+  // left eye's; rightEye holds the right eye's, captured at record time like the
+  // left ones because the game thread may recreate the EFB textures while the
+  // render worker is still encoding.
+  struct EyeTargets {
+    std::array<wgpu::TextureView, MaxColorAttachments> views;
+    std::array<wgpu::TextureView, MaxColorAttachments> resolveViews;
+    wgpu::TextureView depthStencilView;
+    wgpu::Texture copySourceTexture;
+    wgpu::TextureView copySourceView;
+    wgpu::TextureView copySourceDepthView;
+    wgpu::Texture copySourceNormalTexture;
+  };
+  bool replayStereo = false;
+  EyeTargets rightEye;
+  // The right-eye twin of resolveTarget, filled by the right encode. Null when
+  // the copy has no twin, in which case the right encode resolves nothing.
+  TextureHandle resolveTargetRight;
+  // Single-pass stereo: set on the offscreen pass that turned replayed after
+  // earlier passes of its session had been encoded once, into the shared (left)
+  // targets only. The right targets do not hold what this pass loads, so the
+  // encoder copies each loaded attachment left -> right before either eye's
+  // encode. Not carried into continuation passes.
+  struct RightEyeSeed {
+    bool color = false;
+    bool depth = false;
+    wgpu::Texture colorSrc;
+    wgpu::Texture colorDst;
+    wgpu::Texture depthSrc;
+    wgpu::Texture depthDst;
+  };
+  RightEyeSeed rightEyeSeed;
+
+  // The load ops the encoder begins this pass with (an Undefined loadOp falls
+  // back to the clear flags).
+  wgpu::LoadOp color_load_op(uint32_t i) const noexcept {
+    const auto& color = colorAttachments[i];
+    if (color.loadOp != wgpu::LoadOp::Undefined) {
+      return color.loadOp;
+    }
+    return color.clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+  }
+  wgpu::LoadOp depth_load_op() const noexcept {
+    if (!hasDepth) {
+      return wgpu::LoadOp::Undefined;
+    }
+    if (depthLoadOp != wgpu::LoadOp::Undefined) {
+      return depthLoadOp;
+    }
+    return clearDepth ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
+  }
+
   RenderTargetLayout target_layout() const noexcept;
   bool has_consumer() const { return resolveTarget || snapshotColorDst || snapshotDepthDst || snapshotNormalDst; }
   bool has_content() const {

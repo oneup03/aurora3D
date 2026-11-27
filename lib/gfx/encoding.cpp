@@ -33,6 +33,10 @@ using webgpu::g_queue;
 namespace {
 constexpr Module Log{"aurora::gfx"};
 WGPURenderPipeline g_currentPipeline = nullptr;
+// Single-pass stereo eye of the render pass being encoded: -1 / +1 for the left /
+// right encode of a replayed pass, 0 for every other encode. Encoding is single-
+// threaded on the render worker, so a plain global suffices.
+int32_t g_encodeEyeSign = 0;
 
 void apply_viewport(const wgpu::RenderPassEncoder& pass, const Viewport& vp) {
   const float minDepth = gx::UseReversedZ ? 1.f - vp.zfar : vp.znear;
@@ -185,29 +189,23 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
 #endif
 }
 
-void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {
-  ZoneScoped;
-  if (!passInfo.sealed) {
-    return;
-  }
-
-  for (const auto& conv : passInfo.paletteConvs) {
-    tex_palette_conv::run(cmd, conv);
-  }
-  if (passInfo.discardable) {
-    // This pass has no effect and can be safely discarded (e.g. an empty EFB segment between two back-to-back pass
-    // breaks, or an unresolved offscreen pass).
-    return;
-  }
+// Encodes one render pass into one eye's targets. eyeSign is 0 for a pass that
+// is not replayed (its own targets, encoded once), -1 / +1 for the left / right
+// encode of a replayed one: the left uses the pass's own targets, the right the
+// rightEye set captured at record time.
+void render_eye(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex,
+                int32_t eyeSign) {
+  const bool right = eyeSign > 0;
+  const auto& rightEye = passInfo.rightEye;
+  const auto& sceneSize = passInfo.colorAttachments[SceneColorAttachmentIndex].size;
 
   std::array<wgpu::RenderPassColorAttachment, MaxColorAttachments> attachments{};
   for (uint32_t i = 0; i < passInfo.colorAttachmentCount; ++i) {
     const auto& source = passInfo.colorAttachments[i];
     attachments[i] = {
-        .view = source.view,
-        .resolveTarget = source.resolveView,
-        .loadOp = source.loadOp != wgpu::LoadOp::Undefined ? source.loadOp
-                                                           : (source.clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load),
+        .view = right ? rightEye.views[i] : source.view,
+        .resolveTarget = right ? rightEye.resolveViews[i] : source.resolveView,
+        .loadOp = passInfo.color_load_op(i),
         .storeOp = source.storeOp,
         .clearValue =
             {
@@ -222,11 +220,8 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   const wgpu::RenderPassDepthStencilAttachment* depthStencilAttachmentPtr = nullptr;
   if (passInfo.depthStencilView) {
     depthStencilAttachment = {
-        .view = passInfo.depthStencilView,
-        .depthLoadOp = passInfo.hasDepth ? (passInfo.depthLoadOp != wgpu::LoadOp::Undefined
-                                                ? passInfo.depthLoadOp
-                                                : (passInfo.clearDepth ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load))
-                                         : wgpu::LoadOp::Undefined,
+        .view = right ? rightEye.depthStencilView : passInfo.depthStencilView,
+        .depthLoadOp = passInfo.depth_load_op(),
         .depthStoreOp = passInfo.hasDepth ? passInfo.depthStoreOp : wgpu::StoreOp::Undefined,
         .depthClearValue = passInfo.clearDepthValue,
         .stencilLoadOp = passInfo.hasStencil ? passInfo.stencilLoadOp : wgpu::LoadOp::Undefined,
@@ -235,8 +230,9 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     };
     depthStencilAttachmentPtr = &depthStencilAttachment;
   }
-  const auto label = passInfo.label.empty() ? fmt::format("Render pass {}", passIndex)
-                                            : fmt::format("{} {}", passInfo.label, passIndex);
+  const std::string_view eyeSuffix = eyeSign < 0 ? " L" : (eyeSign > 0 ? " R" : "");
+  const auto label = passInfo.label.empty() ? fmt::format("Render pass {}{}", passIndex, eyeSuffix)
+                                            : fmt::format("{} {}{}", passInfo.label, passIndex, eyeSuffix);
   const wgpu::RenderPassDescriptor renderPassDescriptor{
       .label = label.c_str(),
       .colorAttachmentCount = passInfo.colorAttachmentCount,
@@ -246,16 +242,27 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   };
 
   auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
+  g_encodeEyeSign = eyeSign;
   render_pass(pass, frame, passInfo);
+  g_encodeEyeSign = 0;
   pass.End();
 
-  if (passInfo.captureDepthSnapshot) {
-    depth_peek::encode_frame_snapshot(cmd, passInfo.copySourceDepthView,
-                                      passInfo.colorAttachments[SceneColorAttachmentIndex].size, passInfo.msaaSamples);
+  const auto& copySourceTexture = right ? rightEye.copySourceTexture : passInfo.copySourceTexture;
+  const auto& copySourceView = right ? rightEye.copySourceView : passInfo.copySourceView;
+  const auto& copySourceDepthView = right ? rightEye.copySourceDepthView : passInfo.copySourceDepthView;
+
+  // Two-pass stereo takes the auto-convergence snapshot from the frame's last
+  // pass, which belongs to the right eye (the painter's eye loop ends there), so
+  // a replayed pass takes it from its right encode to match.
+  if (passInfo.captureDepthSnapshot && eyeSign >= 0) {
+    depth_peek::encode_frame_snapshot(cmd, copySourceDepthView, sceneSize, passInfo.msaaSamples);
   }
 
-  if (passInfo.resolveTarget) {
-    const auto& dstSize = passInfo.resolveTarget->size;
+  // A replayed pass's right encode resolves into the copy's right-eye twin; a
+  // copy without one is left to the left encode rather than overwritten.
+  const auto& resolveTarget = right ? passInfo.resolveTargetRight : passInfo.resolveTarget;
+  if (resolveTarget) {
+    const auto& dstSize = resolveTarget->size;
     const bool needsConversion = tex_copy_conv::needs_conversion(passInfo.resolveFormat);
     const bool needsScaling = dstSize.width != static_cast<uint32_t>(passInfo.resolveRect.width) ||
                               dstSize.height != static_cast<uint32_t>(passInfo.resolveRect.height);
@@ -266,14 +273,13 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     const tex_copy_conv::ConvRequest convReq{
         .fmt = passInfo.resolveFormat,
         .srcFmt = passInfo.resolveSourceFormat,
-        .srcView = isDepth ? passInfo.copySourceDepthView : passInfo.copySourceView,
+        .srcView = isDepth ? copySourceDepthView : copySourceView,
         .uniformRange = passInfo.resolveUniformRange,
-        .dst = passInfo.resolveTarget,
+        .dst = resolveTarget,
         .sampleFilter = needsScaling ? tex_copy_conv::SampleFilter::Linear : tex_copy_conv::SampleFilter::Nearest,
     };
     const bool needsOpaqueAlpha = !isDepth && !gx::efb_has_alpha(convReq.srcFmt);
-    const bool sameFormat =
-        passInfo.resolveTarget->format == passInfo.colorAttachments[SceneColorAttachmentIndex].format;
+    const bool sameFormat = resolveTarget->format == passInfo.colorAttachments[SceneColorAttachmentIndex].format;
     if (needsConversion) {
       tex_copy_conv::run(cmd, convReq);
     } else if (needsScaling || needsOpaqueAlpha || !sameFormat) {
@@ -281,7 +287,7 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     } else {
       const webgpu::gpu_prof::Zone zone{cmd, "EFB copy"};
       const wgpu::TexelCopyTextureInfo src{
-          .texture = passInfo.copySourceTexture,
+          .texture = copySourceTexture,
           .origin =
               wgpu::Origin3D{
                   .x = static_cast<uint32_t>(passInfo.resolveRect.x),
@@ -289,7 +295,7 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
               },
       };
       const wgpu::TexelCopyTextureInfo dst{
-          .texture = passInfo.resolveTarget->texture,
+          .texture = resolveTarget->texture,
       };
       const wgpu::Extent3D size{
           .width = static_cast<uint32_t>(passInfo.resolveRect.width),
@@ -300,6 +306,11 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     }
   }
 
+  // The public resolve_pass snapshots have one destination each; a replayed
+  // pass fills them from its left encode.
+  if (right) {
+    return;
+  }
   if (passInfo.snapshotColorDst) {
     const webgpu::gpu_prof::Zone zone{cmd, "Pass snapshot"};
     const wgpu::TexelCopyTextureInfo src{
@@ -309,8 +320,8 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
         .texture = passInfo.snapshotColorDst,
     };
     const wgpu::Extent3D size{
-        .width = passInfo.colorAttachments[SceneColorAttachmentIndex].size.width,
-        .height = passInfo.colorAttachments[SceneColorAttachmentIndex].size.height,
+        .width = sceneSize.width,
+        .height = sceneSize.height,
         .depthOrArrayLayers = 1,
     };
     cmd.CopyTextureToTexture(&src, &dst, &size);
@@ -327,12 +338,72 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
         .texture = passInfo.snapshotNormalDst,
     };
     const wgpu::Extent3D size{
-        .width = passInfo.colorAttachments[SceneColorAttachmentIndex].size.width,
-        .height = passInfo.colorAttachments[SceneColorAttachmentIndex].size.height,
+        .width = sceneSize.width,
+        .height = sceneSize.height,
         .depthOrArrayLayers = 1,
     };
     cmd.CopyTextureToTexture(&src, &dst, &size);
   }
+}
+
+// Single-pass stereo: an offscreen session's earlier passes were encoded once,
+// into the shared (left) targets. When a later pass of it turns replayed and
+// loads, the right targets have to start from that same content.
+void seed_right_eye(const wgpu::CommandEncoder& cmd, const RenderPass& passInfo) {
+  const auto& seed = passInfo.rightEyeSeed;
+  if (!seed.color && !seed.depth) {
+    return;
+  }
+  const webgpu::gpu_prof::Zone zone{cmd, "Stereo right-eye seed"};
+  const auto& sceneSize = passInfo.colorAttachments[SceneColorAttachmentIndex].size;
+  // Whole subresource: required for depth formats, and the left and right
+  // offscreen targets are always the same size and format.
+  const wgpu::Extent3D size{
+      .width = sceneSize.width,
+      .height = sceneSize.height,
+      .depthOrArrayLayers = 1,
+  };
+  if (seed.color && seed.colorSrc && seed.colorDst) {
+    const wgpu::TexelCopyTextureInfo src{.texture = seed.colorSrc};
+    const wgpu::TexelCopyTextureInfo dst{.texture = seed.colorDst};
+    cmd.CopyTextureToTexture(&src, &dst, &size);
+  }
+  if (seed.depth && seed.depthSrc && seed.depthDst) {
+    const wgpu::TexelCopyTextureInfo src{.texture = seed.depthSrc};
+    const wgpu::TexelCopyTextureInfo dst{.texture = seed.depthDst};
+    cmd.CopyTextureToTexture(&src, &dst, &size);
+  }
+}
+
+void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {
+  ZoneScoped;
+  if (!passInfo.sealed) {
+    return;
+  }
+
+  // Once per pass even when it is replayed: both eyes' conversions were queued
+  // at record time, and the sources they read were resolved by earlier passes.
+  for (const auto& conv : passInfo.paletteConvs) {
+    tex_palette_conv::run(cmd, conv);
+  }
+  if (passInfo.discardable) {
+    // This pass has no effect and can be safely discarded (e.g. an empty EFB segment between two back-to-back pass
+    // breaks, or an unresolved offscreen pass).
+    return;
+  }
+
+  if (!passInfo.replayStereo) {
+    render_eye(cmd, frame, passInfo, passIndex, 0);
+    return;
+  }
+  // Before either eye: the seed must capture what the left targets hold when
+  // this pass begins, and the left encode is about to draw over them.
+  seed_right_eye(cmd, passInfo);
+  // Single-pass stereo: the same recorded commands into each eye's targets, left
+  // then right, before the next op -- so a copy resolved here is in place for
+  // both eyes of every later pass that samples it.
+  render_eye(cmd, frame, passInfo, passIndex, -1);
+  render_eye(cmd, frame, passInfo, passIndex, 1);
 }
 
 constexpr uint64_t VertexStagingOffset = 0;
@@ -432,6 +503,8 @@ void bind_pipeline(const wgpu::RenderPipeline& pipeline, const wgpu::RenderPassE
   pass.SetPipeline(pipeline);
   g_currentPipeline = pipeline.Get();
 }
+
+int32_t current_encode_eye_sign() noexcept { return g_encodeEyeSign; }
 
 bool bind_pipeline(PipelineRef ref, const wgpu::RenderPassEncoder& pass) {
   CompiledPipeline pipeline;

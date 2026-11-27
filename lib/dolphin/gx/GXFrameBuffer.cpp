@@ -39,32 +39,61 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
   const auto texCopyFmt = g_gxState.texCopyFmt;
   const auto eye = static_cast<u8>(webgpu::g_activeEye);
 
-  const GXState::CopyTextureKey key{
-      .dest = dest,
-      .width = dstWidth,
-      .height = dstHeight,
-      .format = texCopyFmt,
-      .eye = eye,
+  const auto key_for = [&](u8 keyEye) {
+    return GXState::CopyTextureKey{
+        .dest = dest,
+        .width = dstWidth,
+        .height = dstHeight,
+        .format = texCopyFmt,
+        .eye = keyEye,
+    };
   };
-  auto it = g_gxState.copyTextureCache.find(key);
-  if (it == g_gxState.copyTextureCache.end()) {
-    gfx::TextureHandle handle;
-    if (gfx::tex_copy_conv::needs_conversion(texCopyFmt)) {
-      handle = gfx::new_conv_texture(dstWidth, dstHeight, texCopyFmt, "Copy Conv Texture");
-    } else {
-      handle = gfx::new_render_texture(dstWidth, dstHeight, GX_TF_RGBA8, "Resolved Texture");
+  const auto acquire = [&](u8 keyEye) -> GXState::CopyTextureRef& {
+    const auto key = key_for(keyEye);
+    auto it = g_gxState.copyTextureCache.find(key);
+    if (it == g_gxState.copyTextureCache.end()) {
+      gfx::TextureHandle handle;
+      if (gfx::tex_copy_conv::needs_conversion(texCopyFmt)) {
+        handle = gfx::new_conv_texture(dstWidth, dstHeight, texCopyFmt, "Copy Conv Texture");
+      } else {
+        handle = gfx::new_render_texture(dstWidth, dstHeight, GX_TF_RGBA8, "Resolved Texture");
+      }
+      it = g_gxState.copyTextureCache.emplace(key, GXState::CopyTextureRef{.handle = handle, .revision = 0}).first;
     }
-    it = g_gxState.copyTextureCache.emplace(key, GXState::CopyTextureRef{.handle = handle, .revision = 0}).first;
-  }
-  auto& handle = it->second;
+    return it->second;
+  };
+
+  // Single-pass stereo: a replayed pass is encoded once per eye, so a copy taken
+  // from it resolves twice -- the left encode into this eye's texture, the right
+  // encode into the right eye's, the same twin two-pass stereo's right-eye pass
+  // would have filled. Holding handles, not references: the second acquire can
+  // rehash the cache. Every draw of the pass this copy seals has been decoded by
+  // now, so an offscreen pass's lazy replay decision (note_eye_dependent_draw)
+  // is final here.
+  const bool twin = eye == AURORA_EYE_LEFT && gfx::current_pass_replays_stereo();
+  const auto handle = acquire(eye).handle;
+  const auto rightHandle = twin ? acquire(AURORA_EYE_RIGHT).handle : gfx::TextureHandle{};
 
   const auto clearColor = clear && g_gxState.colorUpdate;
   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
   const auto clearDepth = clear && g_gxState.depthUpdate;
-  gfx::resolve_pass_into(handle.handle, rect, clearColor, clearAlpha, clearDepth, g_gxState.clearColor,
-                         clear_depth_value(), texCopyFmt, g_gxState.pixelFmt);
-  ++handle.revision;
-  g_gxState.copyTextures[eye][dest] = handle;
+  gfx::resolve_pass_into(handle, rect, clearColor, clearAlpha, clearDepth, g_gxState.clearColor, clear_depth_value(),
+                         texCopyFmt, g_gxState.pixelFmt, rightHandle);
+  const auto publish = [&](u8 keyEye) {
+    auto& ref = g_gxState.copyTextureCache.find(key_for(keyEye))->second;
+    ++ref.revision;
+    g_gxState.copyTextures[keyEye][dest] = ref;
+  };
+  publish(eye);
+  if (twin) {
+    publish(AURORA_EYE_RIGHT);
+  } else if (webgpu::g_stereoSinglePass) {
+    // The pass is encoded once (an offscreen pass with nothing eye-dependent in
+    // it, so both eyes would resolve the same image). Drop any right twin an
+    // earlier frame left behind, so the right eye falls back to this copy rather
+    // than sampling a stale one.
+    g_gxState.copyTextures[AURORA_EYE_RIGHT].erase(dest);
+  }
   texture::invalidate_bindings();
 }
 } // namespace aurora::gx

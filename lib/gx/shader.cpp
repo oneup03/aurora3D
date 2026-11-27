@@ -1024,15 +1024,18 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
                                   attr_load_nbt_slice(config, NbtSlice::T, vidxAttr));
   }
 
+  // Single-pass stereo shift (stereo_clip) is applied to each projected
+  // position before point/line expansion, exactly where a two-pass per-eye
+  // projection would have produced it, so expansion sees per-eye positions.
   if (config.lineMode == 0) {
     vtxXfrAttrsPre += fmt::format(
         "\n    let mv_pos = vec4f({}, 1.0) * ubuf.postex_mtx[in_pnmtxidx];"
-        "\n    out.pos = vec4f(mv_pos, 1.0) * ubuf.proj;",
+        "\n    out.pos = stereo_clip(vec4f(mv_pos, 1.0) * ubuf.proj);",
         vtx_attr(config, GX_VA_POS));
   } else if (config.lineMode == 3) {
     // GX_POINTS: expand single vertex to axis-aligned screen-space square
     vtxXfrAttrsPre +=
-        "\n    let clip = vec4f(mv_pos, 1.0) * ubuf.proj;"
+        "\n    let clip = stereo_clip(vec4f(mv_pos, 1.0) * ubuf.proj);"
         "\n    let viewport_scale = ubuf.render_viewport_size / max(ubuf.logical_viewport_size, vec2f(1.0));"
         "\n    let point_size = ubuf.line_width * min(viewport_scale.x, viewport_scale.y);"
         "\n    let x_sign = select(-1.0, 1.0, (vidx & 1u) != 0u);"
@@ -1043,8 +1046,8 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   } else {
     // GX_LINES / GX_LINESTRIP: expand line segment perpendicular to direction
     vtxXfrAttrsPre +=
-        "\n    let clip_a = vec4f(mv_pos_a, 1.0) * ubuf.proj;"
-        "\n    let clip_b = vec4f(mv_pos_b, 1.0) * ubuf.proj;"
+        "\n    let clip_a = stereo_clip(vec4f(mv_pos_a, 1.0) * ubuf.proj);"
+        "\n    let clip_b = stereo_clip(vec4f(mv_pos_b, 1.0) * ubuf.proj);"
         "\n    let ndc_a = clip_a.xy / clip_a.w;"
         "\n    let ndc_b = clip_b.xy / clip_b.w;"
         "\n    let viewport_scale = ubuf.render_viewport_size / max(ubuf.logical_viewport_size, vec2f(1.0));"
@@ -1072,6 +1075,7 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
   }
 
   uniBufAttrs += "\n    proj: mat4x4f,";
+  uniBufAttrs += "\n    stereo_shift: vec4f,"; // xy = (wScale, offset); see fill_uniform
   uniBufAttrs += fmt::format("\n    postex_mtx: array<mat3x4f, {}>,", MaxPnMtx + MaxTexMtx);
   uniBufAttrs += fmt::format("\n    nrm_mtx: array<mat3x4f, {}>,", MaxPnMtx);
   std::string fragmentFnPre;
@@ -1210,6 +1214,12 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
       uniBufAttrs += fmt::format("\n    kcolor{}: vec4f,", i);
     }
   }
+  if (info.stereoTexGens.any()) {
+    // Single-pass stereo: the clip-x shift stereo_clip gave this vertex (out.pos
+    // is set in vtxXfrAttrsPre; lineMode 0 only, so it is the vertex's own clip
+    // position). Zero unless a replayed pass is being encoded.
+    vtxXfrAttrs += "\n    let stereo_tc_dx = stereo_dx(out.pos.w);";
+  }
   for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
     if (!info.sampledTexCoords.test(i)) {
       continue;
@@ -1290,6 +1300,15 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
           "\n    if ((ubuf.line_texcoord_mask & (1u << {0})) != 0u && (vidx & 1u) != 0u) {{"
           "\n        tc{0}_proj.y += ubuf.line_tex_offset;"
           "\n    }}",
+          i);
+    }
+    if (info.stereoTexGens.test(i)) {
+      // Single-pass stereo: a screen-space projective texgen follows its vertex's
+      // clip-x shift, (s, t) += dx * (ksx, ktx); fill_uniform leaves the
+      // coefficients 0 for a texgen it does not recognise as screen-space.
+      vtxXfrAttrs += fmt::format(
+          "\n    tc{0}_proj.x += stereo_tc_dx * ubuf.texcoord_scale[{0}].z;"
+          "\n    tc{0}_proj.y += stereo_tc_dx * ubuf.texcoord_scale[{0}].w;",
           i);
     }
     if (tcg.type == GX_TG_MTX3x4) {
@@ -2006,7 +2025,7 @@ struct Immediate {{
     vtx_start: u32,
     current_pnmtx: u32,
     fog_range_base: u32,
-    _pad: u32,
+    eye_sign: i32,
     array_start0: vec4u,
     array_start1: vec4u,
     array_start2: vec4u,
@@ -2027,6 +2046,16 @@ var<uniform> ubuf: Uniform;{1}
 struct VertexOutput {{
     @builtin(position) pos: vec4f,{2}
 }};
+
+// Single-pass stereo: replayed passes are encoded once per eye with eye_sign
+// -1 / +1; every other encode passes 0, which makes this a multiply-add by zero.
+fn stereo_dx(w: f32) -> f32 {{
+    return f32(imm.eye_sign) * (ubuf.stereo_shift.x * w + ubuf.stereo_shift.y);
+}}
+
+fn stereo_clip(clip: vec4f) -> vec4f {{
+    return vec4f(clip.x + stereo_dx(clip.w), clip.yzw);
+}}
 
 @vertex
 fn vs_main(

@@ -527,9 +527,32 @@ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
       .entryCount = textureEntries.size(),
       .entries = textureEntries.data(),
   };
-  return {
+  GXBindGroups groups{
       .textureBindGroup = gfx::bind_group_ref(textureBindGroupDescriptor),
   };
+
+  // Single-pass stereo: bind groups are resolved here at record time, but a
+  // replayed pass's right encode must sample the right eye's EFB copies, so a
+  // draw that samples any gets a second group with the twins swapped in. The
+  // samplers are the texture object's, shared by both eyes.
+  bool hasRightTextures = false;
+  for (u32 i = 0; i < MaxTextures; ++i) {
+    const auto& rightTex = g_gxState.texturesRight[i];
+    if (rightTex && g_gxState.textures[i] && (info.sampledTextures[i] || info.sampledIndTextures[i])) {
+      textureEntries[i * 2].textureView = rightTex->sampleTextureView.Get();
+      hasRightTextures = true;
+    }
+  }
+  if (hasRightTextures) {
+    const WGPUBindGroupDescriptor rightDescriptor{
+        .label = {"GX Texture Bind Group (right eye)", WGPU_STRLEN},
+        .layout = sTextureBindGroupLayout.Get(),
+        .entryCount = textureEntries.size(),
+        .entries = textureEntries.data(),
+    };
+    groups.textureBindGroupRight = gfx::bind_group_ref(rightDescriptor);
+  }
+  return groups;
 }
 
 void initialize() noexcept {
@@ -619,6 +642,9 @@ void shutdown() noexcept {
   }
   for (auto& item : g_gxState.textures) {
     item.ref.reset();
+  }
+  for (auto& item : g_gxState.texturesRight) {
+    item.reset();
   }
   g_gxState.loadedTextures.fill({});
   g_gxState.loadedTluts.fill({});

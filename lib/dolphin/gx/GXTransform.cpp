@@ -1,12 +1,21 @@
 #include "gx.hpp"
 #include "__gx.h"
 #include "dolphin/mtx/GeoTypes.h"
+#include "../../webgpu/gpu.hpp"
 
 static inline void CacheProjectionVector(const f32* ptr, GXProjectionType type) {
   __gx->projType = type;
   for (int i = 0; i < 6; ++i) {
     __gx->projMtx[i] = ptr[i + 1];
   }
+  // Mirror the decoder's projection rule (regs.cpp xf_load_projection) so
+  // GXGetStereoShift sees what the draws will. projMtx keeps the tag: a caller
+  // that saves the projection with GXGetProjectionv and restores it with
+  // GXSetProjectionv gets its stereo shift back along with it.
+  const auto shift = aurora::gx::stereo_shift_for_projection(aurora::webgpu::g_stereoSinglePass, type,
+                                                             __gx->projMtx[1], aurora::webgpu::g_stereoCfg.convergence);
+  __gx->stereoShift[0] = shift.x;
+  __gx->stereoShift[1] = shift.y;
 }
 
 extern "C" {

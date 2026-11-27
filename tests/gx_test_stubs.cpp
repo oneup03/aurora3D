@@ -67,8 +67,10 @@ AuroraStereoConfig g_stereoCfg{
     .srCrosstalkMode = AURORA_SR_CROSSTALK_DEFAULT,
     .srCrosstalkStrength = 1.f,
     .srWeaveContrast = 1.f,
+    .singlePass = false,
 };
 AuroraEye g_activeEye = AURORA_EYE_LEFT;
+bool g_stereoSinglePass = false;
 } // namespace aurora::webgpu
 
 // --- GXState ---
@@ -137,9 +139,13 @@ uint32_t g_testPipelineBuildCount = 0;
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
   ++g_testPipelineBuildCount;
 }
-GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept { return {}; }
+// Non-zero: draws come out as sampling a single-pass stereo right-eye copy twin.
+gfx::BindGroupRef g_testRightBindGroup = 0;
+GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
+  return {.textureBindGroupRight = g_testRightBindGroup};
+}
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept { return {}; }
-gfx::Range build_uniform(const ShaderInfo& info) noexcept { return {.size = 1}; }
+gfx::Range build_uniform(const ShaderInfo& info, const ShaderConfig& config) noexcept { return {.size = 1}; }
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 } // namespace aurora::gx
 
@@ -231,14 +237,18 @@ std::atomic<uint32_t> endOffscreenCount{0};
 std::atomic<uint32_t> resolvePassCount{0};
 std::atomic<uint32_t> offscreenWidth{0};
 std::atomic<uint32_t> offscreenHeight{0};
+std::atomic<uint32_t> eyeDependentDrawCount{0};
 } // namespace testing
+
+void note_eye_dependent_draw() noexcept { testing::eyeDependentDrawCount.fetch_add(1, std::memory_order_release); }
 
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
                        Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
-                       GXPixelFmt sourceFormat) {
+                       GXPixelFmt sourceFormat, TextureHandle rightTexture) {
   testing::resolvePassCount.fetch_add(1, std::memory_order_release);
 }
-void begin_offscreen(uint32_t width, uint32_t height) {
+bool current_pass_replays_stereo() noexcept { return false; }
+void begin_offscreen(uint32_t width, uint32_t height, bool stereoReplay) {
   testing::offscreenWidth.store(width, std::memory_order_relaxed);
   testing::offscreenHeight.store(height, std::memory_order_relaxed);
   testing::beginOffscreenCount.fetch_add(1, std::memory_order_release);
