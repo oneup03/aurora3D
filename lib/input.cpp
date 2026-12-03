@@ -1,5 +1,6 @@
 #include "input.hpp"
 #include "device.hpp"
+#include "frame_motion.hpp"
 #include "internal.hpp"
 #include "io.hpp"
 
@@ -482,6 +483,7 @@ void shutdown() noexcept {
     }
     controller_rumble(controller.first, 0, 0, 0);
   }
+  frame_motion::shutdown();
   device::shutdown();
 }
 } // namespace aurora::input

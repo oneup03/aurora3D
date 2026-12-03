@@ -269,6 +269,15 @@ BOOL PADHasSensor(u32 port, PADSensorType sensor);
 
 BOOL PADGetSensorData(u32 port, PADSensorType sensor, f32* data, int nValues);
 
+// On a Steam Frame, port 0's PAD_SENSOR_GYRO and PAD_SENSOR_ACCEL come from a hand
+// controller as SteamVR tracks it when the pad has neither (Steam Input's pad has
+// none). This picks the hand; the right one by default. No effect elsewhere.
+typedef enum {
+  PAD_MOTION_HAND_LEFT,
+  PAD_MOTION_HAND_RIGHT,
+} PADMotionHand;
+void PADSetMotionHand(PADMotionHand hand);
+
 BOOL PADHasLED(u32 port);
 
 BOOL PADSetRumbleIntensity(u32 port, u16 low, u16 high);

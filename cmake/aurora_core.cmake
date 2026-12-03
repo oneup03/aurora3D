@@ -2,6 +2,8 @@ add_library(aurora_core STATIC
         lib/aurora.cpp
         lib/device.cpp
         lib/device.hpp
+        lib/frame_motion.cpp
+        lib/frame_motion.hpp
         lib/input.cpp
         lib/io.cpp
         lib/io.hpp
@@ -95,7 +97,8 @@ if (AURORA_ENABLE_GX)
         target_link_libraries(aurora_core PRIVATE SRLib::SR d3d12.lib dxgi.lib)
     endif ()
     # Steam Frame output: the consumer adds Frame-3D-Lib (frame3d::frame3d) before
-    # aurora; it needs Linux and Dawn's Vulkan backend for the dma-buf import.
+    # aurora; it needs Linux and Dawn's Vulkan backend for the dma-buf import. The
+    # same definition turns on lib/frame_motion.cpp's controller motion.
     if (TARGET frame3d::frame3d AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND DAWN_ENABLE_VULKAN)
         target_compile_definitions(aurora_core PRIVATE AURORA_ENABLE_STEAM_FRAME)
         target_sources(aurora_core PRIVATE lib/webgpu/steam_frame.cpp lib/webgpu/steam_frame.hpp)

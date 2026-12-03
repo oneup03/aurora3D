@@ -1,5 +1,6 @@
 #include "../../input.hpp"
 #include "../../device.hpp"
+#include "../../frame_motion.hpp"
 #include "../../internal.hpp"
 #include "../../io.hpp"
 #include <dolphin/pad.h>
@@ -372,6 +373,20 @@ static bool controller_has_sensor(const aurora::input::GameController* controlle
 static bool should_use_device_sensor(const u32 port, const aurora::input::GameController* controller,
                                      const PADSensorType sensor) {
   return device_sensor_available_for_port(port, sensor) && !controller_has_sensor(controller, sensor);
+}
+
+// The Steam Frame's hand controller stands in for a pad without the sensor, ahead
+// of the device's own sensors. It has the sensor whenever SteamVR is connected,
+// though its data fails while the controller is asleep.
+static bool should_use_frame_sensor(const u32 port, const aurora::input::GameController* controller,
+                                    const PADSensorType sensor) {
+  return port == PAD_CHAN0 && (sensor == PAD_SENSOR_GYRO || sensor == PAD_SENSOR_ACCEL) &&
+         !controller_has_sensor(controller, sensor) && aurora::frame_motion::available();
+}
+
+static bool get_frame_sensor_data(const PADSensorType sensor, f32* data, const int nValues) {
+  return sensor == PAD_SENSOR_GYRO ? aurora::frame_motion::gyro(data, nValues)
+                                   : aurora::frame_motion::accel(data, nValues);
 }
 
 // ReSharper disable once CppDFAConstantFunctionResult
@@ -1710,7 +1725,7 @@ BOOL PADSetSensorEnabled(const u32 port, const PADSensorType sensor, const BOOL 
                : FALSE;
   }
 
-  return should_use_device_sensor(port, ctrl, sensor) ? TRUE : FALSE;
+  return should_use_frame_sensor(port, ctrl, sensor) || should_use_device_sensor(port, ctrl, sensor) ? TRUE : FALSE;
 }
 
 BOOL PADHasSensor(const u32 port, const PADSensorType sensor) {
@@ -1719,13 +1734,22 @@ BOOL PADHasSensor(const u32 port, const PADSensorType sensor) {
     return TRUE;
   }
 
-  return should_use_device_sensor(port, ctrl, sensor) ? TRUE : FALSE;
+  return should_use_frame_sensor(port, ctrl, sensor) || should_use_device_sensor(port, ctrl, sensor) ? TRUE : FALSE;
+}
+
+void PADSetMotionHand(const PADMotionHand hand) {
+  aurora::frame_motion::set_hand(hand == PAD_MOTION_HAND_LEFT ? aurora::frame_motion::Hand::Left
+                                                              : aurora::frame_motion::Hand::Right);
 }
 
 BOOL PADGetSensorData(const u32 port, const PADSensorType sensor, f32* data, const int nValues) {
   const auto* ctrl = aurora::input::get_controller_for_player(port);
   if (controller_has_sensor(ctrl, sensor)) {
     return SDL_GetGamepadSensorData(ctrl->m_controller, static_cast<SDL_SensorType>(sensor), data, nValues);
+  }
+
+  if (should_use_frame_sensor(port, ctrl, sensor)) {
+    return get_frame_sensor_data(sensor, data, nValues) ? TRUE : FALSE;
   }
 
   if (should_use_device_sensor(port, ctrl, sensor)) {
