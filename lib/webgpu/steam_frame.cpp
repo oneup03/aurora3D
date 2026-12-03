@@ -37,6 +37,9 @@ Clock::time_point g_retryAt{};
 bool g_linearOnly = false;
 bool g_unsupported = false; // latched: this device can't import dma-bufs at all
 bool g_warnedNoFence = false;
+// SteamVR asked the app to quit: no new context until it is running again, since
+// creating one would start it. Leaving the mode clears this.
+bool g_waitForSteamVR = false;
 
 void log_from_library(frame3d_log_level level, const char* message, void*) {
   switch (level) {
@@ -189,12 +192,33 @@ CreateResult create(uint32_t eyeWidth, uint32_t eyeHeight, wgpu::TextureFormat f
 bool is_runtime_available() { return frame3d_runtime_available(); }
 
 bool ensure_ready(uint32_t eyeWidth, uint32_t eyeHeight, wgpu::TextureFormat format) {
+  if (g_ctx != nullptr) {
+    // SteamVR can't close while the app holds its connection, and the overlay is
+    // dead from here on anyway.
+    frame3d_status status{};
+    frame3d_get_status(g_ctx, &status);
+    if (status.quit_requested) {
+      Log.info("Steam Frame: SteamVR asked the app to quit; the overlay returns when SteamVR is running again");
+      destroy();
+      g_waitForSteamVR = true;
+      g_retryAt = Clock::now() + kRetryDelay;
+      return false;
+    }
+  }
   if (g_ctx != nullptr && eyeWidth == g_eyeWidth && eyeHeight == g_eyeHeight && format == g_format) {
     return true;
   }
   destroy();
   if (g_unsupported || eyeWidth == 0 || eyeHeight == 0 || Clock::now() < g_retryAt) {
     return false;
+  }
+  if (g_waitForSteamVR) {
+    // (Scans /proc: once per retry, which g_retryAt spaces out.)
+    if (!frame3d_steamvr_running()) {
+      g_retryAt = Clock::now() + kRetryDelay;
+      return false;
+    }
+    g_waitForSteamVR = false;
   }
   if (!g_device.HasFeature(wgpu::FeatureName::SharedTextureMemoryDmaBuf) ||
       !g_device.HasFeature(wgpu::FeatureName::SharedFenceSyncFD)) {
@@ -283,6 +307,9 @@ void end_frame() {
   g_current = -1;
 }
 
-void shutdown() { destroy(); }
+void shutdown() {
+  destroy();
+  g_waitForSteamVR = false;
+}
 
 } // namespace aurora::webgpu::steam_frame
