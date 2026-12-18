@@ -143,6 +143,126 @@ AuroraBackend aurora_get_backend();
 const AuroraBackend* aurora_get_available_backends(size_t* count);
 float aurora_get_timescale();
 
+typedef enum {
+  AURORA_STEREO_OFF = 0,
+  AURORA_STEREO_SBS,
+  AURORA_STEREO_TAB,
+  AURORA_STEREO_ROW_INTERLACED,
+  AURORA_STEREO_COL_INTERLACED,
+  AURORA_STEREO_CHECKERBOARD,
+  AURORA_STEREO_ANAGLYPH,
+  AURORA_STEREO_LEIASR,
+  // Full SbS on a SteamVR overlay over the game's Steam screen (Steam Frame, Linux);
+  // the window itself gets a blank frame. See lib/webgpu/steam_frame.hpp.
+  AURORA_STEREO_STEAM_FRAME,
+  // Full SbS to an external viewer (Katanga.exe, VRScreenCap, WibbleWobble) through
+  // the Katanga shared texture, on Windows with the D3D12 backend; the window shows
+  // a mono picture. See lib/webgpu/katanga.hpp.
+  AURORA_STEREO_KATANGA,
+} AuroraStereoMode;
+
+// The LeiaSR weaver's own crosstalk-cancellation mode. Zero is DEFAULT (keep the
+// panel's choice -- Dynamic on current panels) so a zero-initialized config
+// leaves the display as shipped.
+typedef enum {
+  AURORA_SR_CROSSTALK_DEFAULT = 0,
+  AURORA_SR_CROSSTALK_OFF,
+  AURORA_SR_CROSSTALK_STATIC,
+  AURORA_SR_CROSSTALK_DYNAMIC,
+} AuroraSrCrosstalkMode;
+
+// Stereo is rendered by recording each frame once and replaying it per eye:
+// the game runs its painter once with the centre camera, and Aurora encodes
+// every EFB pass twice, once into each eye's targets, with the per-draw
+// horizontal shift set through GXSetStereoShift (or the projection shear tag,
+// see GXAurora.h) applied in the vertex shader. A mode other than OFF takes
+// effect at the next frame boundary; read aurora_stereo_frame_active() for the
+// state of the current frame.
+typedef struct {
+  AuroraStereoMode mode;
+  // World-unit distance of the zero-parallax plane. A tagged camera projection
+  // (see GXSetStereoShift) gets the shift separation * (clip.w - convergence).
+  float convergence;
+  // Multiplier applied to all GX indirect-texture matrices (heat haze,
+  // refraction overlays, water distortion). Screen-space refraction creates
+  // vergence-accommodation conflict in stereo because the distorting surface
+  // sits at one depth while the sampled pixels come from varying depths
+  // behind it. Lower values soften the effect; 0 disables it. Only applied
+  // when mode != AURORA_STEREO_OFF. Set to 1.0 for unchanged behavior --
+  // callers building this struct with aggregate init must include this
+  // field, otherwise it zero-initializes to a flat refraction.
+  float refractionAmplitudeScale;
+
+  // Ghost / crosstalk reduction. Every stereo display leaks some of each
+  // eye's image into the other; how visible that leak is depends on the
+  // BRIGHTNESS DIFFERENCE between the eyes, so compressing the signal range
+  // in the compose pass (the last thing that touches the pixels before they
+  // reach the panel) reduces what you see. Two independent levers, both
+  // global, both exact no-ops at their defaults:
+  //
+  //  ghostContrast   1.0 = off. Squeezes toward mid-grey, shrinking |L - R|
+  //                  directly and leaving (1-contrast)/2 of headroom at EACH
+  //                  end of the range. Costs contrast across the whole image.
+  //                  Useful range ~0.90..1.0.
+  //  ghostBlackFloor 0.0 = off. Raises the black floor and leaves white
+  //                  alone. Displays that CANCEL crosstalk (autostereo
+  //                  panels, incl. the LeiaSR weaver) pre-subtract a fraction
+  //                  of the opposite eye, which drives dark pixels below zero
+  //                  where the render target clamps them -- and the clamped
+  //                  part is exactly what survives as a visible ghost. This
+  //                  lever buys foot-room for that. Costs black level rather
+  //                  than contrast. Useful range ~0.02..0.05; blacks go grey
+  //                  fast above that. Only helps on displays that actually
+  //                  cancel; where nothing subtracts, only ghostContrast
+  //                  reduces visible ghosting.
+  //
+  // Both are applied LAST in the compose shader, after mode selection, and
+  // are expected to be forced to (1.0, 0.0) by the caller when mode ==
+  // AURORA_STEREO_OFF. Callers using aggregate init MUST set these -- a
+  // zero-initialized ghostContrast would flatten the image to mid-grey.
+  float ghostContrast;
+  float ghostBlackFloor;
+
+  // The LeiaSR weaver's OWN anti-crosstalk, distinct from the compose-shader
+  // levers above: how hard the panel pre-subtracts the opposite view, and the
+  // weaver's weaving contrast. Used only in AURORA_STEREO_LEIASR, and only when
+  // the installed SR runtime exposes the settings
+  // (aurora_leiasr_crosstalk_available()).
+  //
+  //  srCrosstalkStrength  Multiple of the panel's measured cancellation
+  //                       factors; 1.0 = as shipped. Higher cancels more ghosting
+  //                       but clips more, which ghostBlackFloor gives room for.
+  //  srWeaveContrast      Multiple of the panel's weaving contrast; 1.0 = as
+  //                       shipped. Useful range ~0.5..1.0.
+  //
+  // (DEFAULT, 1.0, 1.0) restores the panel's own settings exactly. Callers using
+  // aggregate init MUST set both floats -- zero strength disables cancellation
+  // and zero contrast flattens the weave.
+  AuroraSrCrosstalkMode srCrosstalkMode;
+  float srCrosstalkStrength;
+  float srWeaveContrast;
+} AuroraStereoConfig;
+
+// Which eye's render targets or EFB copies something refers to.
+typedef enum {
+  AURORA_EYE_LEFT = 0,
+  AURORA_EYE_RIGHT = 1,
+} AuroraEye;
+
+void aurora_set_stereo_config(const AuroraStereoConfig* cfg);
+// True for a stereo frame: the most recent config pushed before this frame's
+// aurora_begin_frame had a mode other than OFF. Latched once per frame, so a
+// config pushed mid-frame only takes effect next frame. In a stereo frame the
+// painter runs once, recording into the left eye's targets, and Aurora replays
+// every EFB pass for the right eye.
+bool aurora_stereo_frame_active(void);
+bool aurora_stereo_mode_supported(AuroraStereoMode mode);
+// True once a live LeiaSR weaver has accepted the srCrosstalk* settings, i.e.
+// the panel is weaving and the SR runtime exposes its anti-crosstalk controls.
+// False before the first weave, on runtimes without the controls, and after the
+// weaver goes away. Thread-safe; meant for gating settings UI.
+bool aurora_leiasr_crosstalk_available(void);
+
 #ifdef __cplusplus
 }
 #endif

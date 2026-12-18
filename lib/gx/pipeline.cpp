@@ -63,11 +63,23 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
     return;
   }
   const auto& resources = gfx::detail::resources();
-  pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+  // Single-pass stereo: a replayed pass encodes each recorded draw once per eye.
+  // The recorded immediates stay eye-independent; the eye goes on a copy.
+  const int32_t eyeSign = gfx::current_encode_eye_sign();
+  if (eyeSign == 0) {
+    pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+  } else {
+    DrawImmediateData immediates = data.immediateData;
+    immediates.eyeSign = eyeSign;
+    pass.SetImmediates(0, &immediates, sizeof(immediates));
+  }
   const std::array offsets{data.uniformRange.offset};
   pass.SetBindGroup(1, resources.uniformBindGroup, offsets.size(), offsets.data());
-  if (data.bindGroups.textureBindGroup) {
-    pass.SetBindGroup(2, gfx::find_bind_group(data.bindGroups.textureBindGroup));
+  const auto textureBindGroup = eyeSign > 0 && data.bindGroups.textureBindGroupRight != 0
+                                    ? data.bindGroups.textureBindGroupRight
+                                    : data.bindGroups.textureBindGroup;
+  if (textureBindGroup) {
+    pass.SetBindGroup(2, gfx::find_bind_group(textureBindGroup));
   }
   pass.SetIndexBuffer(resources.indexBuffer, wgpu::IndexFormat::Uint16, data.idxRange.offset, data.idxRange.size);
   if (data.dstAlpha != UINT32_MAX) {

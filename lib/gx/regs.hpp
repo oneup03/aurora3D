@@ -18,4 +18,14 @@ void handle_xf(u16 addr, std::span<const u8> data) noexcept;
 
 bool copy_xf_data(u32 addr, const u8* data, u32 len, std::endian e) noexcept;
 
+// Single-pass stereo shift for subsequent draws. It lives in the draw uniform,
+// so a change dirties it, which also keeps draws with different shifts from
+// being merged.
+inline void set_stereo_shift(Vec2<f32> shift) noexcept {
+  if (g_gxState.stereoShift != shift) {
+    g_gxState.stereoShift = shift;
+    g_gxState.dirty |= DirtyUniform;
+  }
+}
+
 } // namespace aurora::gx::fifo

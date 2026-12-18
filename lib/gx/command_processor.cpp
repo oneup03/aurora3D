@@ -3,6 +3,7 @@
 #include "../gfx/depth_peek.hpp"
 #include "../gfx/recording.hpp"
 #include "../internal.hpp"
+#include "../webgpu/gpu.hpp"
 #include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
 #include "gx.hpp"
@@ -137,6 +138,9 @@ struct DrawCache {
   u8 lineMode = 0;
   bool hasPipeline = false;
   gfx::Range uniformRange{};
+  // currentPnMtx the uniform was built with; see the stereo texgen check in
+  // push_gx_draw.
+  u32 uniformPnMtx = UINT32_MAX;
   gfx::Range fogRange{};
   FogRangeLutKey fogRangeKey{};
   bool hasFogRange = false;
@@ -148,10 +152,31 @@ FogRangeLutKey fog_range_lut_key() noexcept {
   const auto& state = g_gxState.fog;
   const f32 logicalWidth = std::max(g_gxState.logicalViewport.width, 1.f);
   const f32 renderWidth = std::max(g_gxState.renderViewport.width, 1.f);
+
+  // The fog range curve is centred on the PROJECTION AXIS: it models how much
+  // longer the true eye-to-pixel distance is than the Z depth, which is zero at
+  // the axis and grows with angular distance from it. The shader evaluates it
+  // per fragment by screen X (`abuf[fog_range_base + u32(in.pos.x)]`), so the
+  // centre has to sit where the axis actually lands on screen.
+  //
+  // An off-axis projection's shear lives in proj.m0[2] and slides the whole
+  // image by -m0[2] in NDC, and its fog range centre IS its axis, so the centre
+  // moves with it. Zero for a symmetric projection.
+  //
+  // A stereo frame's camera projection carries its shear only as a tag, which
+  // the decoder strips (it becomes the stereo shift): one table is built on the
+  // centre axis and the fragment shader reads it offset by each eye's axis
+  // (stereo_shift.z). Leave that out and each eye evaluates the curve at a
+  // different offset for the same world point -- denser fog toward one edge,
+  // thinner toward the other, mirrored between the eyes: a smooth horizontal
+  // brightness ramp that differs between the eyes, worst at the screen edge
+  // where the curve is steepest.
+  const f32 axisShift = g_gxState.projType == GX_PERSPECTIVE ? -g_gxState.proj.m0[2] : 0.f;
+
   return {
       .rangeK = state.rangeK,
       .rangeCenter = ((static_cast<f32>(state.rangeCenter) - g_gxState.logicalViewport.left) / logicalWidth) * 2.f -
-                     1.f + (g_gxState.renderViewport.left / renderWidth) * 2.f,
+                     1.f + (g_gxState.renderViewport.left / renderWidth) * 2.f + axisShift,
       .renderWidth = renderWidth,
       .targetWidth = gfx::get_render_target_size().x,
   };
@@ -432,9 +457,17 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     }
   }
 
-  const bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0;
+  // The single-pass stereo texgen coefficients in the uniform are fitted against
+  // the current position matrix, which otherwise reaches the shader only through
+  // the immediates (a currentPnMtx change does not dirty the uniform). Only
+  // while fill_uniform actually runs that fit.
+  const bool uniformReadsPnMtx = cache.shaderInfo.stereoTexGens.any() && webgpu::g_stereoFrame &&
+                                 state.stereoShift != Vec2<f32>{};
+  const bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0 &&
+                            (!uniformReadsPnMtx || cache.uniformPnMtx == state.currentPnMtx);
   if (!uniformValid) {
-    cache.uniformRange = build_uniform(cache.shaderInfo);
+    cache.uniformRange = build_uniform(cache.shaderInfo, cache.config.shaderConfig);
+    cache.uniformPnMtx = state.currentPnMtx;
     state.dirty &= ~DirtyUniform;
   }
   if (cache.config.shaderConfig.fogRangeEnabled) {
@@ -458,6 +491,21 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, gfx::Rang
     instanceCount = vtxCount;
   }
   cache.lastDrawFmt = fmt;
+  // Single-pass stereo: an offscreen pass is encoded per eye only once it holds
+  // a draw that can come out differently in the two eyes -- one sampling a
+  // right-eye copy twin, or one the game wants shifted. Reported before the copy
+  // that seals the pass is processed, so its twin decision sees it. Merged draws
+  // (draw_prim) share this draw's state, so this one report covers them.
+  if (webgpu::g_stereoFrame &&
+      (cache.bindGroups.textureBindGroupRight != 0 || state.stereoShift != Vec2<f32>{})) {
+    gfx::note_eye_dependent_draw();
+  }
+  // A draw under a constant shift (2D at HUD depth) takes its scissor with it;
+  // a world draw's shift depends on depth, so its scissor stays put.
+  if (webgpu::g_stereoFrame) {
+    const f32 constantShift = state.stereoShift.x == 0.f ? state.stereoShift.y : 0.f;
+    gfx::set_scissor_stereo_shift(constantShift * 0.5f * std::max(state.renderViewport.width, 1.f));
+  }
   gfx::push_draw_command(DrawData{
       .pipeline = cache.pipelineRef,
       .bindGroups = cache.bindGroups,
@@ -589,7 +637,14 @@ void handle_aurora(ByteReader& reader) noexcept {
     for (u32 reg = 0x20; reg <= 0x26; ++reg) {
       g_gxState.xfRegValid.reset(reg);
     }
+    // A projection load like any other: resets the stereo shift, and an
+    // arbitrary 4x4 is never read as a stereo tag.
+    set_stereo_shift({});
     g_gxState.dirty |= DirtyUniform;
+  } else if (subCmd == GX_AURORA_SET_STEREO_SHIFT) {
+    const f32 wScale = reader.read<f32>();
+    const f32 offset = reader.read<f32>();
+    set_stereo_shift({wScale, offset});
   } else if (subCmd >= GX_AURORA_LOAD_ARRAYBASE && subCmd <= (GX_AURORA_LOAD_ARRAYBASE | 0x0f)) {
     const u32 attrIdx = subCmd - GX_AURORA_LOAD_ARRAYBASE + GX_VA_POS;
     const u64 arrayAddr = reader.read<u64>();
@@ -696,7 +751,7 @@ void handle_aurora(ByteReader& reader) noexcept {
   } else if (subCmd == GX_AURORA_BEGIN_OFFSCREEN) {
     const u32 width = reader.read<u32>();
     const u32 height = reader.read<u32>();
-    gfx::begin_offscreen(width, height);
+    gfx::begin_offscreen(width, height, true);
   } else if (subCmd == GX_AURORA_END_OFFSCREEN) {
     gfx::end_offscreen();
   } else if (subCmd == GX_AURORA_DESTROY_TEXOBJ) {

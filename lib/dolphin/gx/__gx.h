@@ -160,6 +160,8 @@ struct __GXData_struct {
                     // bit 2: gen mode
                     // bit 3: VCD
                     // bit 4: VAT
+
+  f32 stereoShift[2]; // single-pass stereo (wScale, offset), for GXGetStereoShift
 };
 
 extern __GXData_struct* __gx;

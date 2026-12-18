@@ -1,8 +1,10 @@
 #include "regs.hpp"
 
+#include "../webgpu/gpu.hpp"
 #include "gx_fmt.hpp"
 #include "texture.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 
@@ -95,9 +97,23 @@ void bp_ind_mtx(u8 reg, u32 value) noexcept {
   u32 column = (reg - 0x06) % 3;
   auto& info = g_gxState.indTexMtxs[idx];
 
+  // Stereo-only amplitude scale: shrink the indirect-texture distortion when
+  // stereo is active. Screen-space refraction (heat haze, water, overlay
+  // distortion) sits at one depth while the sampled FB pixels come from
+  // varying depths behind it -- the depth mismatch reads as
+  // vergence-accommodation conflict / eye strain in 3D. This is the single
+  // chokepoint for both BP-write paths (GXSetIndTexMtx packs into the same
+  // registers, J3DGDSetIndTexMtx writes them directly), so all J3D / JPA /
+  // per-particle-callback refraction passes are covered. Treated as 1.0 in
+  // mono so non-stereo rendering is unaffected.
+  f32 ampScale = 1.0f;
+  if (webgpu::g_stereoCfg.mode != AURORA_STEREO_OFF) {
+    ampScale = std::clamp(webgpu::g_stereoCfg.refractionAmplitudeScale, 0.0f, 1.0f);
+  }
+
   auto& packedColumn = column == 0 ? info.mtx.m0 : (column == 1 ? info.mtx.m1 : info.mtx.m2);
-  packedColumn.x = static_cast<float>(sext11(reg_get(value, 11, 0))) / 1024.0f;
-  packedColumn.y = static_cast<float>(sext11(reg_get(value, 11, 11))) / 1024.0f;
+  packedColumn.x = static_cast<float>(sext11(reg_get(value, 11, 0))) / 1024.0f * ampScale;
+  packedColumn.y = static_cast<float>(sext11(reg_get(value, 11, 11))) / 1024.0f * ampScale;
 
   // The SDK writes two scale bits per column, but the hardware ignores the top bit from the third column,
   // leaving an effective 5-bit value for adjScale = scaleExp + 17.
@@ -920,11 +936,24 @@ void xf_load_projection(const u8* data) noexcept {
     proj.m1[3] = p3;
     proj.m3[3] = 1.0f;
   } else {
-    proj.m0[2] = p1;
+    // A stereo tag is carried by the stereo shift instead (see
+    // xf_projection_stereo_shift); both eyes then draw from the centre matrix.
+    const bool replay = webgpu::g_stereoFrame;
+    proj.m0[2] = is_stereo_shear_tag(replay, GX_PERSPECTIVE, p1) ? 0.f : p1;
     proj.m1[2] = p3;
     proj.m3[2] = -1.0f;
   }
+  g_gxState.projDecodedForReplay = webgpu::g_stereoFrame;
   g_gxState.dirty |= DirtyUniform;
+}
+
+// Every projection load resets the stereo shift, or sets it from a tag. Runs for
+// deduplicated loads too: a GXSetStereoShift override between two identical
+// projection loads must still end at the second one.
+void xf_projection_stereo_shift(const u8* data) noexcept {
+  const auto projType = static_cast<GXProjectionType>(read_bits<u32>(data + 24));
+  set_stereo_shift(stereo_shift_for_projection(webgpu::g_stereoFrame, projType, read_bits<f32>(data + 4),
+                                               webgpu::g_stereoCfg.convergence));
 }
 
 // Compare raw bits instead of floats
@@ -1149,11 +1178,14 @@ void handle_xf(u16 addr, std::span<const u8> data) noexcept {
       i += 5;
       continue;
     }
-    // Projection depends only on its XF block, so identical loads can dedupe
+    // Projection depends only on its XF block (and the stereo latch, which
+    // decides whether a stereo tag is stripped), so identical loads can dedupe
     if (reg == 0x20 && count - i >= 7) {
-      if (!xf_block_unchanged(0x20, wordData, 7)) {
+      const bool unchanged = xf_block_unchanged(0x20, wordData, 7);
+      if (!unchanged || g_gxState.projDecodedForReplay != webgpu::g_stereoFrame) {
         xf_load_projection(wordData);
       }
+      xf_projection_stereo_shift(wordData);
       i += 6;
       continue;
     }

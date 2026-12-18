@@ -52,6 +52,21 @@ void increment_merged_draw_count() noexcept {}
 namespace aurora::webgpu {
 GraphicsConfig g_graphicsConfig{};
 bool g_dualSourceBlendingSupported = false;
+// Referenced by the decoder's stereo handling (the projection tag's convergence
+// and the indirect-texture amplitude scale). Defaults here are the stereo-off
+// values, so those code paths stay inert under test unless a case deliberately
+// sets them.
+AuroraStereoConfig g_stereoCfg{
+    .mode = AURORA_STEREO_OFF,
+    .convergence = 0.f,
+    .refractionAmplitudeScale = 1.f,
+    .ghostContrast = 1.f,
+    .ghostBlackFloor = 0.f,
+    .srCrosstalkMode = AURORA_SR_CROSSTALK_DEFAULT,
+    .srCrosstalkStrength = 1.f,
+    .srWeaveContrast = 1.f,
+};
+bool g_stereoFrame = false;
 } // namespace aurora::webgpu
 
 // --- GXState ---
@@ -87,7 +102,9 @@ void evict_tlut_object(u32 tlutObjId) noexcept {
   }
 }
 void evict_copy_texture(const void* dest) noexcept {
-  g_gxState.copyTextures.erase(dest);
+  for (auto& copies : g_gxState.copyTextures) {
+    copies.erase(dest);
+  }
   for (auto it = g_gxState.copyTextureCache.begin(); it != g_gxState.copyTextureCache.end();) {
     if (it->first.dest == dest) {
       g_gxState.copyTextureCache.erase(it++);
@@ -118,9 +135,13 @@ uint32_t g_testPipelineBuildCount = 0;
 void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXVtxFmt fmt) noexcept {
   ++g_testPipelineBuildCount;
 }
-GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept { return {}; }
+// Non-zero: draws come out as sampling a single-pass stereo right-eye copy twin.
+gfx::BindGroupRef g_testRightBindGroup = 0;
+GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
+  return {.textureBindGroupRight = g_testRightBindGroup};
+}
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept { return {}; }
-gfx::Range build_uniform(const ShaderInfo& info) noexcept { return {.size = 1}; }
+gfx::Range build_uniform(const ShaderInfo& info, const ShaderConfig& config) noexcept { return {.size = 1}; }
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 } // namespace aurora::gx
 
@@ -134,6 +155,7 @@ Range push_storage(const uint8_t* data, size_t length) { return {}; }
 Vec2<uint32_t> get_render_target_size() noexcept { return {640, 480}; }
 void set_viewport(const Viewport& viewport) noexcept {}
 void set_scissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h) noexcept {}
+void set_scissor_stereo_shift(float rightEyePixels) noexcept {}
 bool g_testNormalAttachment = false;
 bool has_normal_attachment() noexcept { return g_testNormalAttachment; }
 RenderTargetLayout get_render_target_layout() noexcept {
@@ -212,14 +234,18 @@ std::atomic<uint32_t> endOffscreenCount{0};
 std::atomic<uint32_t> resolvePassCount{0};
 std::atomic<uint32_t> offscreenWidth{0};
 std::atomic<uint32_t> offscreenHeight{0};
+std::atomic<uint32_t> eyeDependentDrawCount{0};
 } // namespace testing
+
+void note_eye_dependent_draw() noexcept { testing::eyeDependentDrawCount.fetch_add(1, std::memory_order_release); }
 
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
                        Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
-                       GXPixelFmt sourceFormat) {
+                       GXPixelFmt sourceFormat, TextureHandle rightTexture) {
   testing::resolvePassCount.fetch_add(1, std::memory_order_release);
 }
-void begin_offscreen(uint32_t width, uint32_t height) {
+bool current_pass_replays_stereo() noexcept { return false; }
+void begin_offscreen(uint32_t width, uint32_t height, bool stereoReplay) {
   testing::offscreenWidth.store(width, std::memory_order_relaxed);
   testing::offscreenHeight.store(height, std::memory_order_relaxed);
   testing::beginOffscreenCount.fetch_add(1, std::memory_order_release);

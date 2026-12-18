@@ -38,6 +38,24 @@ using namespace detail;
 namespace {
 constexpr Module Log{"aurora::gfx"};
 
+// Single-pass stereo state of the open offscreen session (start_offscreen to
+// finish_current_offscreen; its passes are chained by copies). A game-driven
+// session in a replay frame starts out encoded once into the shared targets and
+// turns replayed per eye at its first eye-dependent draw
+// (note_eye_dependent_draw); that pass and every later pass of the session are
+// then encoded for both eyes.
+struct OffscreenStereoSession {
+  // Eligible for replay: a game-driven session in a replay frame. Sessions from
+  // the public create_pass API, and every session outside replay frames, are
+  // never replayed.
+  bool lazy = false;
+  bool replayed = false;
+  // The pass that turned replayed seeds the right targets from the left.
+  bool seeded = false;
+  uint32_t width = 0;
+  uint32_t height = 0;
+};
+
 struct FrameRecorder {
   FramePacket* packet = nullptr;
   size_t frameSlot = 0;
@@ -45,6 +63,7 @@ struct FrameRecorder {
   uint32_t drawCallCount = 0;
   uint32_t mergedDrawCallCount = 0;
   bool inOffscreen = false;
+  OffscreenStereoSession offscreenStereo;
   std::optional<RenderPass> suspendedEfbPass;
   Viewport suspendedEfbViewport;
   ClipRect suspendedEfbScissor;
@@ -80,38 +99,71 @@ std::string pass_label(std::string_view kind) {
 }
 
 void set_efb_targets(RenderPass& pass) {
+  // Recording always targets the left eye's EFB set (the only one in mono).
+  // In a stereo frame the encoder replays the pass into the right eye's set,
+  // captured below.
+  const auto& frameBuffer = webgpu::g_frameBuffer;
+  const auto& frameBufferResolved = webgpu::g_frameBufferResolved;
+  const auto& depthBuffer = webgpu::g_depthBuffer;
+  const auto& normalBuffer = webgpu::g_normalBuffer;
+
   const auto layout = scene_render_target_layout();
   pass.colorAttachmentCount = layout.colorAttachmentCount;
   auto& sceneColor = pass.colorAttachments[SceneColorAttachmentIndex];
   sceneColor.semantic = ColorAttachmentSemantic::SceneColor;
   sceneColor.format = layout.colorAttachments[SceneColorAttachmentIndex].format;
-  sceneColor.size = webgpu::g_frameBuffer.size;
-  sceneColor.view = webgpu::g_frameBuffer.view;
-  sceneColor.resolveView = layout.sampleCount > 1 ? webgpu::g_frameBufferResolved.view : nullptr;
+  sceneColor.size = frameBuffer.size;
+  sceneColor.view = frameBuffer.view;
+  sceneColor.resolveView = layout.sampleCount > 1 ? frameBufferResolved.view : nullptr;
   for (uint32_t i = SceneColorAttachmentIndex + 1; i < layout.colorAttachmentCount; ++i) {
     auto& color = pass.colorAttachments[i];
     color.semantic = layout.colorAttachments[i].semantic;
     color.format = layout.colorAttachments[i].format;
     if (color.semantic == ColorAttachmentSemantic::Normal) {
-      color.size = webgpu::g_normalBuffer.size;
-      color.view = webgpu::g_normalBuffer.view;
+      color.size = normalBuffer.size;
+      color.view = normalBuffer.view;
     } else {
       AURORA_ASSERT(false, "Scene render-target attachment {} has no backing texture", i);
     }
   }
-  pass.depthStencilView = webgpu::g_depthBuffer.view;
+  pass.depthStencilView = depthBuffer.view;
   pass.depthStencilFormat = layout.depthStencilFormat;
   pass.copySourceTexture =
-      webgpu::g_graphicsConfig.msaaSamples > 1 ? webgpu::g_frameBufferResolved.texture : webgpu::g_frameBuffer.texture;
-  pass.copySourceView =
-      webgpu::g_graphicsConfig.msaaSamples > 1 ? webgpu::g_frameBufferResolved.view : webgpu::g_frameBuffer.view;
-  pass.copySourceDepthView = webgpu::g_depthBuffer.view;
+      webgpu::g_graphicsConfig.msaaSamples > 1 ? frameBufferResolved.texture : frameBuffer.texture;
+  pass.copySourceView = webgpu::g_graphicsConfig.msaaSamples > 1 ? frameBufferResolved.view : frameBuffer.view;
+  pass.copySourceDepthView = depthBuffer.view;
   if (webgpu::g_graphicsConfig.normalBuffer) {
-    pass.copySourceNormalTexture = webgpu::g_normalBuffer.texture;
+    pass.copySourceNormalTexture = normalBuffer.texture;
   }
   pass.msaaSamples = layout.sampleCount;
   pass.hasDepth = true;
   pass.hasStencil = false;
+
+  // Stereo: the encoder replays this pass into the right eye's set captured
+  // here.
+  pass.replayStereo = webgpu::g_stereoFrame;
+  pass.rightEye = {};
+  if (!pass.replayStereo) {
+    return;
+  }
+  const auto& frameBufferR = webgpu::g_frameBufferRight;
+  const auto& frameBufferResolvedR = webgpu::g_frameBufferResolvedRight;
+  auto& rightEye = pass.rightEye;
+  rightEye.views[SceneColorAttachmentIndex] = frameBufferR.view;
+  rightEye.resolveViews[SceneColorAttachmentIndex] = layout.sampleCount > 1 ? frameBufferResolvedR.view : nullptr;
+  for (uint32_t i = SceneColorAttachmentIndex + 1; i < layout.colorAttachmentCount; ++i) {
+    if (pass.colorAttachments[i].semantic == ColorAttachmentSemantic::Normal) {
+      rightEye.views[i] = webgpu::g_normalBufferRight.view;
+    }
+  }
+  rightEye.depthStencilView = webgpu::g_depthBufferRight.view;
+  rightEye.copySourceTexture =
+      webgpu::g_graphicsConfig.msaaSamples > 1 ? frameBufferResolvedR.texture : frameBufferR.texture;
+  rightEye.copySourceView = webgpu::g_graphicsConfig.msaaSamples > 1 ? frameBufferResolvedR.view : frameBufferR.view;
+  rightEye.copySourceDepthView = webgpu::g_depthBufferRight.view;
+  if (webgpu::g_graphicsConfig.normalBuffer) {
+    rightEye.copySourceNormalTexture = webgpu::g_normalBufferRight.texture;
+  }
 }
 
 void set_single_color_target(RenderPass& pass, wgpu::TextureFormat format, const wgpu::Extent3D size,
@@ -128,11 +180,16 @@ void set_single_color_target(RenderPass& pass, wgpu::TextureFormat format, const
 struct OffscreenCacheKey {
   uint32_t width;
   uint32_t height;
+  // 0 for the shared / left-eye targets, 1 for the right-eye set a replayed
+  // offscreen pass encodes into in single-pass stereo (see start_offscreen).
+  uint32_t eye = 0;
 
-  bool operator==(const OffscreenCacheKey& rhs) const { return width == rhs.width && height == rhs.height; }
+  bool operator==(const OffscreenCacheKey& rhs) const {
+    return width == rhs.width && height == rhs.height && eye == rhs.eye;
+  }
   template <typename H>
   friend H AbslHashValue(H h, const OffscreenCacheKey& key) {
-    return H::combine(std::move(h), key.width, key.height);
+    return H::combine(std::move(h), key.width, key.height, key.eye);
   }
 };
 struct OffscreenCacheEntry {
@@ -369,15 +426,15 @@ void push_draw_command(DrawCommand data) {
   ++g_recorder.drawCallCount;
 }
 
-OffscreenCacheEntry get_offscreen_textures(uint32_t width, uint32_t height) {
-  OffscreenCacheKey key{width, height};
+OffscreenCacheEntry get_offscreen_textures(uint32_t width, uint32_t height, uint32_t eye = 0) {
+  OffscreenCacheKey key{width, height, eye};
   if (const auto it = g_offscreenCache.find(key); it != g_offscreenCache.end()) {
     return it->second;
   }
   const auto colorFormat = webgpu::g_graphicsConfig.surfaceConfiguration.format;
   const wgpu::Extent3D size{width, height, 1};
   const wgpu::TextureDescriptor colorDesc{
-      .label = "Offscreen Color",
+      .label = eye == 0 ? "Offscreen Color" : "Offscreen Color (right eye)",
       .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc |
                wgpu::TextureUsage::CopyDst,
       .dimension = wgpu::TextureDimension::e2D,
@@ -395,9 +452,12 @@ OffscreenCacheEntry get_offscreen_textures(uint32_t width, uint32_t height) {
       .format = colorFormat,
   };
   const auto depthFormat = webgpu::g_graphicsConfig.depthFormat;
+  // Single-pass stereo: a session that turns replayed mid-way seeds the right
+  // eye's depth from the shared/left one (encoding.cpp seed_right_eye).
   const wgpu::TextureDescriptor depthDesc{
-      .label = "Offscreen Depth",
-      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding,
+      .label = eye == 0 ? "Offscreen Depth" : "Offscreen Depth (right eye)",
+      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding |
+               (eye == 0 ? wgpu::TextureUsage::CopySrc : wgpu::TextureUsage::CopyDst),
       .dimension = wgpu::TextureDimension::e2D,
       .size = size,
       .format = depthFormat,
@@ -437,6 +497,8 @@ void resume_efb_pass_loading(const RenderPass& prevPass) {
       .clearDepth = false,
       .hasDepth = prevPass.hasDepth,
       .hasStencil = prevPass.hasStencil,
+      .replayStereo = prevPass.replayStereo,
+      .rightEye = prevPass.rightEye,
   };
   for (uint32_t i = 0; i < newPass.colorAttachmentCount; ++i) {
     newPass.colorAttachments[i].loadOp = wgpu::LoadOp::Undefined;
@@ -467,6 +529,43 @@ void suspend_efb() {
   g_recorder.suspendedEfbScissor = g_recorder.cachedScissor;
 }
 
+enum class OffscreenStereoOutcome : uint8_t {
+  Shared,
+  Replayed,
+  ReplayedSeeded,
+};
+
+// Diagnostics: one info line per distinct (size, outcome), capped per process.
+void log_offscreen_stereo_outcome(const OffscreenStereoSession& session) {
+  if (!session.lazy) {
+    return;
+  }
+  const auto outcome = !session.replayed ? OffscreenStereoOutcome::Shared
+                                         : (session.seeded ? OffscreenStereoOutcome::ReplayedSeeded
+                                                           : OffscreenStereoOutcome::Replayed);
+  struct Logged {
+    uint32_t width;
+    uint32_t height;
+    OffscreenStereoOutcome outcome;
+  };
+  static std::array<Logged, 16> s_logged{};
+  static size_t s_loggedCount = 0;
+  if (s_loggedCount == s_logged.size()) {
+    return;
+  }
+  for (size_t i = 0; i < s_loggedCount; ++i) {
+    const auto& entry = s_logged[i];
+    if (entry.width == session.width && entry.height == session.height && entry.outcome == outcome) {
+      return;
+    }
+  }
+  s_logged[s_loggedCount++] = {session.width, session.height, outcome};
+  const std::string_view text = outcome == OffscreenStereoOutcome::Shared     ? "shared"
+                                : outcome == OffscreenStereoOutcome::Replayed ? "replayed per eye"
+                                                                              : "replayed per eye (seeded from left)";
+  Log.debug("stereo offscreen {}x{}: {}", session.width, session.height, text);
+}
+
 void finish_current_offscreen() {
   AURORA_ASSERT(g_recorder.active() && g_recorder.currentRenderPass != UINT32_MAX,
                 "finish_current_offscreen called outside of an active recording frame");
@@ -477,15 +576,63 @@ void finish_current_offscreen() {
   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
   g_recorder.offscreenColor = {};
   g_recorder.offscreenDepth = {};
+  log_offscreen_stereo_outcome(g_recorder.offscreenStereo);
+  g_recorder.offscreenStereo = {};
 }
 
-void start_offscreen(uint32_t width, uint32_t height) {
+// Single-pass stereo: the current pass of a lazy offscreen session has recorded
+// its first eye-dependent draw. Encode it, and through resolve_pass_into every
+// later pass of the session, once per eye, the right eye into its own targets.
+void replay_current_offscreen_pass() {
+  auto& session = g_recorder.offscreenStereo;
+  auto& pass = current_render_passes()[g_recorder.currentRenderPass];
+  AURORA_ASSERT(!pass.sealed && !pass.replayStereo, "Offscreen pass {} cannot turn replayed",
+                g_recorder.currentRenderPass);
+
+  // Allocated on first need, so sessions that stay shared never create them.
+  const auto rightEntry = get_offscreen_textures(session.width, session.height, 1);
+  pass.replayStereo = true;
+  pass.rightEye = {};
+  pass.rightEye.views[SceneColorAttachmentIndex] = rightEntry.color.view;
+  pass.rightEye.depthStencilView = rightEntry.depth.view;
+  pass.rightEye.copySourceTexture = rightEntry.color.texture;
+  pass.rightEye.copySourceView = rightEntry.color.view;
+  pass.rightEye.copySourceDepthView = rightEntry.depth.view;
+
+  // A session's first pass clears both attachments. A later one (a copy's
+  // continuation) loads what the session's earlier passes drew, and those were
+  // encoded once, into the shared targets only: seed whatever this pass loads.
+  auto& seed = pass.rightEyeSeed;
+  seed = {};
+  if (pass.color_load_op(SceneColorAttachmentIndex) == wgpu::LoadOp::Load) {
+    seed.color = true;
+    seed.colorSrc = g_recorder.offscreenColor.texture;
+    seed.colorDst = rightEntry.color.texture;
+  }
+  if (pass.depth_load_op() == wgpu::LoadOp::Load) {
+    seed.depth = true;
+    seed.depthSrc = g_recorder.offscreenDepth.texture;
+    seed.depthDst = rightEntry.depth.texture;
+  }
+  session.replayed = true;
+  session.seeded = seed.color || seed.depth;
+}
+
+void start_offscreen(uint32_t width, uint32_t height, bool stereoReplay) {
   AURORA_ASSERT(width != 0 && height != 0, "start_offscreen requires nonzero dimensions ({}x{})", width, height);
   AURORA_ASSERT(g_recorder.active(), "start_offscreen called outside of an active recording frame");
 
   auto offscreenEntry = get_offscreen_textures(width, height);
   g_recorder.offscreenColor = std::move(offscreenEntry.color);
   g_recorder.offscreenDepth = std::move(offscreenEntry.depth);
+  // Single-pass stereo: a game-driven offscreen framebuffer is replayed per eye
+  // only once something drawn into it can differ between the eyes. The bloom and
+  // depth-of-field chains downsample and blur per-eye captures of the scene,
+  // and encoding them once would composite the left eye's glow into both; but
+  // shadow maps and the minimap are eye-independent and are encoded once, with
+  // copies taken from them shared by both eyes. The session starts shared and
+  // note_eye_dependent_draw decides.
+  g_recorder.offscreenStereo = {.lazy = stereoReplay, .width = width, .height = height};
 
   RenderPass newPass{
       .label = pass_label("Offscreen"),
@@ -627,6 +774,7 @@ void shutdown_recording() {
   g_recorder.offscreenDepth = {};
   g_recorder.suspendedEfbPass.reset();
   g_recorder.inOffscreen = false;
+  g_recorder.offscreenStereo = {};
   g_recorder.packet = nullptr;
   g_recorder.frameSlot = 0;
   g_recorder.suppressRenderWorker = false;
@@ -638,13 +786,17 @@ namespace testing {
 void suppress_render_worker(bool suppress) noexcept { g_recorder.suppressRenderWorker = suppress; }
 
 void seed_offscreen_cache(uint32_t width, uint32_t height, wgpu::TextureFormat colorFormat,
-                          wgpu::TextureFormat depthFormat) {
+                          wgpu::TextureFormat depthFormat, uint32_t eye) {
   const wgpu::Extent3D size{width, height, 1};
-  g_offscreenCache.insert_or_assign(OffscreenCacheKey{width, height},
+  g_offscreenCache.insert_or_assign(OffscreenCacheKey{width, height, eye},
                                     OffscreenCacheEntry{
                                         .color = {.size = size, .format = colorFormat},
                                         .depth = {.size = size, .format = depthFormat},
                                     });
+}
+
+bool offscreen_cache_contains(uint32_t width, uint32_t height, uint32_t eye) noexcept {
+  return g_offscreenCache.contains(OffscreenCacheKey{width, height, eye});
 }
 
 } // namespace testing
@@ -813,6 +965,19 @@ void set_scissor(const ClipRect& cmd) noexcept {
   }
 }
 
+void set_scissor_stereo_shift(float rightEyePixels) noexcept {
+  auto& passes = current_render_passes();
+  if (g_recorder.currentRenderPass >= passes.size()) {
+    return;
+  }
+  // Read before push_command, which may grow the list.
+  if (passes[g_recorder.currentRenderPass].recordedScissorStereoShift == rightEyePixels) {
+    return;
+  }
+  passes[g_recorder.currentRenderPass].recordedScissorStereoShift = rightEyePixels;
+  push_command(CommandType::SetScissorStereoShift, Command::Data{.scissorStereoShift = rightEyePixels});
+}
+
 template <>
 void push_draw_command(clear::DrawData data) {
   push_draw_command(make_draw_command<clear::render>(data));
@@ -825,10 +990,12 @@ PipelineRef pipeline_ref(const clear::PipelineConfig& config) {
 
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
                        Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
-                       GXPixelFmt sourceFormat) {
+                       GXPixelFmt sourceFormat, TextureHandle rightTexture) {
   // Resolve current render pass
   auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
   prevPass.resolveTarget = std::move(texture);
+  AURORA_ASSERT(!rightTexture || prevPass.replayStereo, "Right-eye copy twin requested from a pass that is not replayed");
+  prevPass.resolveTargetRight = prevPass.replayStereo ? std::move(rightTexture) : TextureHandle{};
   prevPass.resolveRect = rect;
   prevPass.resolveFormat = resolveFormat;
   prevPass.resolveSourceFormat = sourceFormat;
@@ -866,6 +1033,8 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
       .clearDepth = clearDepth && fullTarget,
       .hasDepth = prevPass.hasDepth,
       .hasStencil = prevPass.hasStencil,
+      .replayStereo = prevPass.replayStereo,
+      .rightEye = prevPass.rightEye,
   };
   const bool fullColorClear = clearColor && clearAlpha && fullTarget;
   for (uint32_t i = 0; i < newPass.colorAttachmentCount; ++i) {
@@ -920,6 +1089,26 @@ void queue_palette_conv(tex_palette_conv::ConvRequest req) {
 }
 
 bool is_offscreen() noexcept { return g_recorder.inOffscreen; }
+
+bool current_pass_replays_stereo() noexcept {
+  if (!g_recorder.active() || g_recorder.currentRenderPass >= current_render_passes().size()) {
+    return false;
+  }
+  return current_render_passes()[g_recorder.currentRenderPass].replayStereo;
+}
+
+void note_eye_dependent_draw() noexcept {
+  auto& session = g_recorder.offscreenStereo;
+  // The common case by far: an EFB pass (always replayed), or a session that
+  // already turned replayed or can never be.
+  if (!session.lazy || session.replayed) {
+    return;
+  }
+  if (!g_recorder.inOffscreen || g_recorder.currentRenderPass >= current_render_passes().size()) {
+    return;
+  }
+  replay_current_offscreen_pass();
+}
 
 bool has_normal_attachment() noexcept {
   CHECK(g_recorder.currentRenderPass != UINT32_MAX, "has_normal_attachment called outside of a frame");
@@ -978,7 +1167,7 @@ bool push_custom_draw(DrawTypeId type, const void* payload, size_t payloadSize) 
   return true;
 }
 
-void begin_offscreen(uint32_t width, uint32_t height) {
+void begin_offscreen(uint32_t width, uint32_t height, bool stereoReplay) {
   ZoneScoped;
   AURORA_ASSERT(width != 0 && height != 0, "begin_offscreen requires nonzero dimensions ({}x{})", width, height);
   AURORA_ASSERT(g_recorder.active() && g_recorder.currentRenderPass != UINT32_MAX,
@@ -989,7 +1178,7 @@ void begin_offscreen(uint32_t width, uint32_t height) {
   } else {
     suspend_efb();
   }
-  start_offscreen(width, height);
+  start_offscreen(width, height, stereoReplay && webgpu::g_stereoFrame);
 }
 
 void end_offscreen() {

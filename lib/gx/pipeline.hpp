@@ -16,6 +16,9 @@ struct DrawData {
   uint32_t instanceCount;
   uint32_t dstAlpha;
 };
+// Recorded inline in the command list; the right-eye bind group reference took
+// the last free 8 bytes.
+static_assert(sizeof(DrawData) <= gfx::InlineDrawPayloadSize);
 
 constexpr uint32_t GXPipelineConfigVersion = 13;
 struct PipelineConfig {

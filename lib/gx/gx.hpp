@@ -13,6 +13,7 @@
 #include <memory>
 #include <array>
 #include <cfloat>
+#include <cmath>
 
 #define M_PIF 3.14159265358979323846f
 
@@ -81,7 +82,10 @@ struct DrawImmediateData {
   u32 vtxStart = 0;
   u32 currentPnMtx = 0;
   u32 fogRangeBase = 0;
-  u32 _pad = 0;
+  // Single-pass stereo: -1 / +1 while a replayed pass is encoded for the left /
+  // right eye, 0 otherwise (which makes the vertex shader's stereo shift a
+  // no-op). Recorded draws always hold 0; gx::render stamps the eye on a copy.
+  s32 eyeSign = 0;
   std::array<u32, MaxIndexAttr> arrayStart{};
 };
 static_assert(std::has_unique_object_representations_v<DrawImmediateData>);
@@ -318,14 +322,16 @@ struct GXState {
     u32 width = 0;
     u32 height = 0;
     GXTexFmt format = GX_TF_I4;
+    u8 eye = 0;
 
     bool operator==(const CopyTextureKey& rhs) const {
-      return dest == rhs.dest && width == rhs.width && height == rhs.height && format == rhs.format;
+      return dest == rhs.dest && width == rhs.width && height == rhs.height && format == rhs.format &&
+             eye == rhs.eye;
     }
 
     template <typename H>
     friend H AbslHashValue(H h, const CopyTextureKey& key) {
-      return H::combine(std::move(h), key.dest, key.width, key.height, key.format);
+      return H::combine(std::move(h), key.dest, key.width, key.height, key.format, key.eye);
     }
   };
 
@@ -334,6 +340,13 @@ struct GXState {
   u32 currentPnMtx;
   Mat4x4<float> proj;
   GXProjectionType projType; // for GXGetProjectionv
+  // Single-pass stereo shift (wScale, offset) for subsequent draws; see
+  // GXSetStereoShift. Uploaded next to proj in the draw uniform.
+  Vec2<float> stereoShift{};
+  // Whether proj was decoded under the stereo latch, which strips the stereo
+  // shear tag; the projection XF dedup must not reuse a matrix decoded under
+  // the other rule.
+  bool projDecodedForReplay = false;
   FogState fog;
   GXCullMode cullMode = GX_CULL_BACK;
   u8 lineWidth = 0;
@@ -406,11 +419,20 @@ struct GXState {
   u32 texCopyDstHeight = 0;
   bool texCopyDstWide = false;
   const void* texCopyDest = nullptr;
-  absl::flat_hash_map<const void*, CopyTextureRef> copyTextures;
+  // Indexed by AuroraEye. Stereo renders each eye into its own EFB, so a copy
+  // taken from a replayed pass exists once per eye: sharing one texture per
+  // destination would let the right eye sample the left eye's picture. Mono
+  // only ever touches index 0, as does a copy taken from a pass encoded once,
+  // which both eyes then share (see find_right_copy_texture).
+  std::array<absl::flat_hash_map<const void*, CopyTextureRef>, 2> copyTextures;
   absl::flat_hash_map<CopyTextureKey, CopyTextureRef> copyTextureCache;
 
   // Cache state
   std::array<gfx::TextureBind, MaxTextures> textures;
+  // Single-pass stereo: the right eye's twin of textures[i] when it is an EFB
+  // copy (or a palette conversion of one) taken from a replayed pass, null when
+  // the right eye samples the same texture. Resolved alongside textures[i].
+  std::array<gfx::TextureHandle, MaxTextures> texturesRight;
   u16 lastVtxSize = 0;
   GXVtxFmt lastVtxFmt = GX_MAX_VTXFMT;
   u8 dirty = DirtyAll;
@@ -439,6 +461,7 @@ void set_viewport_policy(AuroraViewportPolicy policy) noexcept;
 void clear_static_texture_cache() noexcept;
 void clear_copy_texture_cache() noexcept;
 void evict_copy_texture(const void* dest) noexcept;
+const GXState::CopyTextureRef* find_copy_texture(const void* dest) noexcept;
 void evict_texture_object(u32 texObjId) noexcept;
 void evict_tlut_object(u32 tlutObjId) noexcept;
 Vec2<uint32_t> logical_fb_size() noexcept;
@@ -455,6 +478,27 @@ void resolve_sampled_textures(const ShaderInfo& info) noexcept;
 inline float clear_depth_value() {
   const float normalizedDepth = static_cast<float>(g_gxState.clearDepth) / 16777215.f;
   return UseReversedZ ? (1.f - normalizedDepth) : normalizedDepth;
+}
+
+// Stereo. In a stereo frame the game keeps loading one centre projection, but
+// tags the scene's with its right-eye stereo shear in [0][2]
+// (its own projections are otherwise symmetric). Shared by the client-side
+// shadow (GXGetStereoShift) and the decoder so both apply the same rule.
+constexpr f32 StereoShearTagEpsilon = 1e-7f;
+inline bool is_stereo_shear_tag(bool replayFrame, GXProjectionType type, f32 shear) noexcept {
+  return replayFrame && type == GX_PERSPECTIVE && std::abs(shear) > StereoShearTagEpsilon;
+}
+// The stereo shift a projection load leaves behind: (0, 0), or for a tagged load
+// the shift whose right eye reproduces the tag. With wScale = -shear and
+// offset = -wScale * convergence, clip.x += eye * (wScale * w + offset) is the
+// off-axis per-eye camera clip.x += eye * separation * (w - convergence).
+inline Vec2<f32> stereo_shift_for_projection(bool replayFrame, GXProjectionType type, f32 shear,
+                                             f32 convergence) noexcept {
+  if (!is_stereo_shear_tag(replayFrame, type, shear)) {
+    return {};
+  }
+  const f32 wScale = -shear;
+  return {wScale, -wScale * convergence};
 }
 
 static inline bool requires_load_conversion(const GXTexObj_& obj) {
@@ -514,7 +558,11 @@ struct PipelineConfig;
 struct PipelineOptions;
 
 struct GXBindGroups {
-  gfx::BindGroupRef textureBindGroup;
+  gfx::BindGroupRef textureBindGroup = 0;
+  // Single-pass stereo: textureBindGroup with the right eye's copy twins
+  // substituted (GXState::texturesRight), used when a replayed pass is encoded
+  // for the right eye. 0 when the right eye samples the same textures.
+  gfx::BindGroupRef textureBindGroupRight = 0;
 };
 // Output info from shader generation
 struct ShaderInfo {
@@ -529,6 +577,11 @@ struct ShaderInfo {
   std::bitset<MaxIndStages> usedIndStages;
   std::bitset<MaxTextures> sampledIndTextures;
   std::bitset<MaxIndTexMtxs> usedIndTexMtxs;
+  // Single-pass stereo: sampled texcoords that may be screen-space projective
+  // (GX_TG_POS / GX_TG_MTX3x4, no normalize, no per-vertex position or tex
+  // matrix index, triangles). The shader shifts these by the uniform's
+  // texcoord_scale[i].zw, which fill_uniform fills only when it recognises one.
+  std::bitset<MaxTexCoord> stereoTexGens;
   u32 uniformSize = 0;
   bool usesFog : 1 = false;
   bool lightingEnabled : 1 = false;
